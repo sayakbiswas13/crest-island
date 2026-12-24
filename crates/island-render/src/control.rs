@@ -2354,6 +2354,39 @@ mod tests {
     }
 
     #[test]
+    fn round_tiles_have_names_and_pills_do_not() {
+        // A round tile has no label, so its hover name is all that says
+        // what it is; a pill already carries its name.
+        let mut seen = Vec::new();
+        for hit in ROUNDS {
+            let name = round_name(hit).expect("every round tile needs a name");
+            assert!(!name.is_empty() && !seen.contains(&name));
+            seen.push(name);
+        }
+        for hit in PILLS {
+            assert_eq!(round_name(hit), None);
+        }
+    }
+
+    #[test]
+    fn battery_page_areas() {
+        let mid = MODE_Y + SEG_H * 0.5;
+        for i in 0..3 {
+            let x = PAD + i as f32 * (SEG_W + SEG_GAP) + SEG_W * 0.5;
+            assert_eq!(at(Page::Battery, x, mid), Some(ControlHit::PowerMode(i)));
+            assert_eq!(
+                at(Page::Battery, x, POWER_Y + SEG_H * 0.5),
+                Some(ControlHit::Power(i))
+            );
+        }
+        // Between two pills there is nothing to press.
+        assert_eq!(at(Page::Battery, PAD + SEG_W + SEG_GAP * 0.5, mid), None);
+        for (i, y) in BATTERY_ROW_Y.into_iter().enumerate() {
+            assert_eq!(at(Page::Battery, 100.0, y + 10.0), Some(ControlHit::Row(i)));
+        }
+    }
+
+    #[test]
     fn media_buttons_and_sliders() {
         let mid = RIGHT_X + COL * 0.5;
         let y = PAD + MEDIA_BUTTON_Y;
