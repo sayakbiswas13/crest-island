@@ -1,0 +1,14 @@
+[package]
+name = "island-render"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+island-core.workspace = true
+windows.workspace = true
+windows-numerics.workspace = true
+windows-core.workspace = true

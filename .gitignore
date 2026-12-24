@@ -1,0 +1,8 @@
+/target
+*.log
+/out
+/.cargo/config.toml
+# Created by Windows when the identity package is registered.
+/packaging/microsoft.system.package.metadata/
+# Local working notes.
+/CLAUDE.md

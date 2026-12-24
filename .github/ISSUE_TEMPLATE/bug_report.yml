@@ -1,0 +1,34 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you saw. Leave out private details such as notification text or network names.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Windows version and build
+      placeholder: "Windows 11 24H2, build 26100.xxxx"
+    validations:
+      required: true
+  - type: input
+    id: displays
+    attributes:
+      label: Monitors and scaling
+      placeholder: "2 monitors, 100 % and 150 %"
+  - type: dropdown
+    id: often
+    attributes:
+      label: How often
+      options: [Every time, Sometimes, Once]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Crest Island version or commit

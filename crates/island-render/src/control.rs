@@ -1,0 +1,2195 @@
+//! The control center. It lives in its own window at the right end of the
+//! bar; the shape grows down and to the left from under its button, inside
+//! a window that never resizes.
+//!
+//! Main page: Wi-Fi and Bluetooth tiles (the round icon switches the radio,
+//! the name opens its list), a media tile, and Display and Sound sliders.
+//! The Wi-Fi and Bluetooth pages replace it with a list.
+//!
+//! ```text
+//! root (scaled to the monitor DPI)
+//! └─ fade (reduced-motion fade)
+//!    └─ panel (opacity follows the first few DIPs of height)
+//!       ├─ body with soft shadow, inner edge highlight
+//!       └─ content, clipped to the body
+//!          ├─ main page: tiles, media, sliders
+//!          └─ list page
+//! ```
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use island_core::layout::control as K;
+use island_core::Tuning;
+use windows::core::{Interface, Result};
+use windows::UI::Color;
+use windows::UI::Composition::{
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual, Visual,
+};
+use windows_numerics::Vector3;
+
+use crate::anim::{h, tween_scalar, tween_vec2, tween_vec3, tween_vec3_curve, uniform_scale};
+use crate::content::{glyph, ControlView, IconImage, NetworkList, NoticeList, Toggle};
+use crate::gfx::{Gfx, Painter, Seg, TextStyle};
+use crate::motion::Motion;
+use crate::surface::{blink, co, color, v2, v3, Group, Layers};
+use crate::theme::Theme;
+
+// Layout, in DIPs from the open shape's top-left corner.
+const PAD: f32 = 14.0;
+const GAP: f32 = 12.0;
+const COL: f32 = (K::OPEN_WIDTH - PAD * 2.0 - GAP) * 0.5;
+const RIGHT_X: f32 = PAD + COL + GAP;
+const TILE_H: f32 = 64.0;
+const ROW_Y: [f32; 4] = [
+    PAD,
+    PAD + (TILE_H + GAP),
+    PAD + (TILE_H + GAP) * 2.0,
+    PAD + (TILE_H + GAP) * 3.0,
+];
+/// Left part of a radio tile that switches it; the rest opens its list.
+const ICON_ZONE: f32 = 60.0;
+const MEDIA_H: f32 = TILE_H * 2.0 + GAP;
+const MEDIA_BUTTON_Y: f32 = 114.0;
+const MEDIA_BUTTON_DX: f32 = 44.0;
+const MEDIA_BUTTON: f32 = 36.0;
+const ROUND_X: [f32; 2] = [RIGHT_X, RIGHT_X + COL - TILE_H];
+const CARD_W: f32 = K::OPEN_WIDTH - PAD * 2.0;
+const CARD_H: f32 = 62.0;
+const CARD_Y: [f32; 2] = [
+    PAD + (TILE_H + GAP) * 4.0,
+    PAD + (TILE_H + GAP) * 4.0 + CARD_H + GAP,
+];
+const TRACK_X: f32 = PAD + 44.0;
+const TRACK_W: f32 = CARD_W - 88.0;
+const TRACK_DY: f32 = 38.0;
+const TRACK_H: f32 = 6.0;
+// List pages.
+const HEADER_H: f32 = 56.0;
+const ROW_H: f32 = 36.0;
+/// Rows that fit between the header and the footer.
+pub const MAX_ROWS: usize = 10;
+const NOTICE_H: f32 = 72.0;
+const NOTICE_ICON: f32 = 36.0;
+/// The "Clear all" pill: x, y, width, height.
+const CLEAR: (f32, f32, f32, f32) = (K::OPEN_WIDTH - 20.0 - 78.0, 14.0, 78.0, 28.0);
+/// Notifications that fit.
+pub const MAX_NOTICES: usize = 5;
+const FOOTER_Y: f32 = HEADER_H + ROW_H * MAX_ROWS as f32;
+const FOOTER_H: f32 = 40.0;
+/// The "Disconnect" pill on the connected network: (left, width, height).
+const DISCONNECT: (f32, f32, f32) = (K::OPEN_WIDTH - PAD - 92.0, 86.0, 24.0);
+// Sound and battery pages.
+const BIG_Y: f32 = 70.0;
+// Sound page: a caption and a slider for the output, the same for the
+// microphone, then a row per app.
+const OUT_CAP_Y: f32 = 62.0;
+const SOUND_TRACK_Y: f32 = 96.0;
+const MIC_CAP_Y: f32 = 124.0;
+const MIC_TRACK_Y: f32 = 158.0;
+const APPS_CAP_Y: f32 = 186.0;
+const APP_Y0: f32 = 208.0;
+const APP_H: f32 = 40.0;
+/// App rows that fit.
+pub const MAX_APPS: usize = 5;
+const APP_NAME_W: f32 = 128.0;
+const APP_TRACK_X: f32 = PAD + 140.0;
+const APP_TRACK_W: f32 = 148.0;
+/// The icon at the left of a slider, which mutes: (x, width).
+const KNOB_ICON: (f32, f32) = (PAD, 38.0);
+const _: () = assert!(APP_Y0 + APP_H * MAX_APPS as f32 <= FOOTER_Y);
+const BATTERY_BAR_Y: f32 = 142.0;
+// Calendar page.
+const CAL_TOP_H: f32 = 84.0;
+const CAL_MONTH_Y: f32 = 92.0;
+const CAL_NAV: f32 = 32.0;
+const CAL_NAV_X: [f32; 2] = [K::OPEN_WIDTH - PAD - 70.0, K::OPEN_WIDTH - PAD - 34.0];
+const CAL_NAMES_Y: f32 = 134.0;
+const CAL_GRID_Y: f32 = 156.0;
+const CAL_CELL_W: f32 = (K::OPEN_WIDTH - PAD * 2.0) / 7.0;
+const CAL_CELL_H: f32 = 42.0;
+const SWITCH_W: f32 = 40.0;
+const SWITCH_X: f32 = K::OPEN_WIDTH - PAD - 6.0 - SWITCH_W;
+
+const _: () = assert!(CARD_Y[1] + CARD_H + PAD <= K::OPEN_HEIGHT);
+const _: () = assert!(FOOTER_Y + FOOTER_H <= K::OPEN_HEIGHT);
+const _: () = assert!(CAL_GRID_Y + CAL_CELL_H * 6.0 <= FOOTER_Y);
+const _: () = assert!(HEADER_H + NOTICE_H * MAX_NOTICES as f32 <= FOOTER_Y);
+
+/// The tiles and round buttons of the main page, in press-feedback order.
+const WIFI: usize = 0;
+const BLUETOOTH: usize = 1;
+const MIC: usize = 2;
+const AWAKE: usize = 3;
+const LOCK: usize = 4;
+const SNIP: usize = 5;
+const SETTINGS: usize = 6;
+/// (x, y, width) of each; all are `TILE_H` tall.
+const SLOTS: [(f32, f32, f32); 7] = [
+    (PAD, ROW_Y[0], COL),
+    (PAD, ROW_Y[1], COL),
+    (PAD, ROW_Y[2], COL),
+    (PAD, ROW_Y[3], COL),
+    (RIGHT_X, ROW_Y[3], COL),
+    (ROUND_X[0], ROW_Y[2], TILE_H),
+    (ROUND_X[1], ROW_Y[2], TILE_H),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slider {
+    Brightness,
+    Volume,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Main,
+    Wifi,
+    Bluetooth,
+    Notifications,
+    Calendar,
+    Sound,
+    Battery,
+    /// Sound: choose the output device / the microphone.
+    Output,
+    Input,
+    /// Programs running in the background.
+    Apps,
+}
+
+/// What a point in the open control center lands on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ControlHit {
+    /// The round icon of a tile: switch the radio.
+    WifiToggle,
+    BluetoothToggle,
+    /// The name part of a tile: open its list.
+    WifiList,
+    BluetoothList,
+    /// Mute / unmute the microphone.
+    Mic,
+    /// Keep the PC awake, or stop doing so.
+    Awake,
+    Lock,
+    /// Start a screen snip.
+    Snip,
+    /// Open Windows Settings.
+    Settings,
+    /// The speaker icon: mute / unmute.
+    Mute,
+    /// A slider, with the value (0..=1) at that point.
+    Track(Slider, f32),
+    /// Sound page: a level, with the value (0..=1) at that point.
+    Level(Knob, f32),
+    /// Sound page: the name of an app, which mutes it.
+    AppMute(usize),
+    /// Sound page: a device name, which opens its list (true: microphone).
+    Pick(bool),
+    /// Previous, play / pause, next.
+    Media(usize),
+    /// On a list page.
+    Back,
+    /// The on / off switch; on the notifications page, "Clear all".
+    Switch,
+    Row(usize),
+    /// The close mark of a notification.
+    Dismiss(usize),
+    /// Wi-Fi list: the "Disconnect" pill at the right of a row.
+    Disconnect(usize),
+    /// Background apps: an item of the open row menu (see [`APP_MENU`]).
+    Menu(usize),
+    /// Calendar: show the month this many months away.
+    Month(i32),
+    /// Calendar: back to the current month.
+    Today,
+    Footer,
+}
+
+/// Size of the opening a drop-down grows out of, under its bar item, DIPs.
+const SEED: (f32, f32) = (72.0, 28.0);
+/// Corner radius of the outline once it clears the shadow.
+const FULL_RADIUS: f32 = K::RADIUS + K::MARGIN;
+
+impl ControlHit {
+    /// The tile to press down for this hit, if it is one.
+    pub fn tile(self) -> Option<usize> {
+        Some(match self {
+            Self::WifiToggle | Self::WifiList => WIFI,
+            Self::BluetoothToggle | Self::BluetoothList => BLUETOOTH,
+            Self::Mic => MIC,
+            Self::Awake => AWAKE,
+            Self::Lock => LOCK,
+            Self::Snip => SNIP,
+            Self::Settings => SETTINGS,
+            _ => return None,
+        })
+    }
+}
+
+/// A level on the Sound page that is not one of the main sliders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Knob {
+    /// Input level of the microphone.
+    Mic,
+    /// Volume of the app in this row.
+    App(usize),
+}
+
+/// Value of a Sound page level for a pointer at window x (DIPs), 0..=1.
+pub fn knob_value(knob: Knob, x: f32) -> f32 {
+    let cx = x - (K::RIGHT - K::OPEN_WIDTH);
+    match knob {
+        Knob::Mic => ((cx - TRACK_X) / TRACK_W).clamp(0.0, 1.0),
+        Knob::App(_) => ((cx - APP_TRACK_X) / APP_TRACK_W).clamp(0.0, 1.0),
+    }
+}
+
+/// Value of a slider for a pointer at window x (DIPs), clamped to 0..=1.
+pub fn slider_value(x: f32) -> f32 {
+    ((x - (K::RIGHT - K::OPEN_WIDTH) - TRACK_X) / TRACK_W).clamp(0.0, 1.0)
+}
+
+/// Hit test the open control center; (x, y) in window DIPs.
+/// The items of a background app's menu, in order.
+pub const APP_MENU: [&str; 4] = ["Open", "Quit", "End task", "Show in folder"];
+const MENU_W: f32 = 172.0;
+const MENU_ITEM_H: f32 = 32.0;
+const MENU_PAD: f32 = 5.0;
+/// Width of the "more" button at the right of a background app's row.
+const MORE_W: f32 = 36.0;
+
+/// Where the menu of list row `row` sits: (x, y, width, height). Under the
+/// row, or above it when there is no room below.
+fn app_menu_rect(row: usize) -> (f32, f32, f32, f32) {
+    let h = MENU_ITEM_H * APP_MENU.len() as f32 + MENU_PAD * 2.0;
+    let x = K::OPEN_WIDTH - PAD - MENU_W;
+    let below = HEADER_H + ROW_H * (row as f32 + 1.0) - 2.0;
+    let y = if below + h <= FOOTER_Y + FOOTER_H - 6.0 {
+        below
+    } else {
+        HEADER_H + ROW_H * row as f32 - h + 2.0
+    };
+    (x, y, MENU_W, h)
+}
+
+/// The item of row `row`'s open menu at a point in the window's DIPs.
+pub fn app_menu_hit(row: usize, x: f32, y: f32) -> Option<usize> {
+    let (cx, cy) = (x - (K::RIGHT - K::OPEN_WIDTH), y - K::TOP);
+    let (mx, my, mw, mh) = app_menu_rect(row);
+    if !(mx..mx + mw).contains(&cx) || !(my + MENU_PAD..my + mh - MENU_PAD).contains(&cy) {
+        return None;
+    }
+    Some((((cy - my - MENU_PAD) / MENU_ITEM_H) as usize).min(APP_MENU.len() - 1))
+}
+
+pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
+    let (cx, cy) = (x - (K::RIGHT - K::OPEN_WIDTH), y - K::TOP);
+    let within = |l: f32, t: f32, w: f32, h: f32| cx >= l && cx < l + w && cy >= t && cy < t + h;
+    if page == Page::Calendar {
+        if within(0.0, FOOTER_Y, K::OPEN_WIDTH, FOOTER_H) {
+            return Some(ControlHit::Footer);
+        }
+        for (x0, delta) in CAL_NAV_X.into_iter().zip([-1, 1]) {
+            if within(x0, CAL_MONTH_Y, CAL_NAV, CAL_NAV) {
+                return Some(ControlHit::Month(delta));
+            }
+        }
+        if within(0.0, 0.0, K::OPEN_WIDTH, CAL_TOP_H) {
+            return Some(ControlHit::Today);
+        }
+        return None;
+    }
+    if matches!(page, Page::Sound | Page::Battery) {
+        if within(0.0, 0.0, 170.0, HEADER_H) {
+            return Some(ControlHit::Back);
+        }
+        if within(0.0, FOOTER_Y, K::OPEN_WIDTH, FOOTER_H) {
+            return Some(ControlHit::Footer);
+        }
+        if page == Page::Sound {
+            if within(TRACK_X - 6.0, SOUND_TRACK_Y - 16.0, TRACK_W + 18.0, 32.0) {
+                return Some(ControlHit::Track(Slider::Volume, slider_value(x)));
+            }
+            if within(KNOB_ICON.0, SOUND_TRACK_Y - 16.0, KNOB_ICON.1, 32.0) {
+                return Some(ControlHit::Mute);
+            }
+            if within(PAD, OUT_CAP_Y - 5.0, K::OPEN_WIDTH - PAD * 2.0, 24.0) {
+                return Some(ControlHit::Pick(false));
+            }
+            if within(PAD, MIC_CAP_Y - 5.0, K::OPEN_WIDTH - PAD * 2.0, 24.0) {
+                return Some(ControlHit::Pick(true));
+            }
+            if within(TRACK_X - 6.0, MIC_TRACK_Y - 16.0, TRACK_W + 18.0, 32.0) {
+                return Some(ControlHit::Level(Knob::Mic, knob_value(Knob::Mic, x)));
+            }
+            if within(KNOB_ICON.0, MIC_TRACK_Y - 16.0, KNOB_ICON.1, 32.0) {
+                return Some(ControlHit::Mic);
+            }
+            if cy >= APP_Y0 && cy < APP_Y0 + APP_H * MAX_APPS as f32 {
+                let row = ((cy - APP_Y0) / APP_H) as usize;
+                if (APP_TRACK_X - 8.0..APP_TRACK_X + APP_TRACK_W + 12.0).contains(&cx) {
+                    let knob = Knob::App(row);
+                    return Some(ControlHit::Level(knob, knob_value(knob, x)));
+                }
+                if (PAD..PAD + APP_NAME_W + 8.0).contains(&cx) {
+                    return Some(ControlHit::AppMute(row));
+                }
+            }
+        }
+        return None;
+    }
+    if page != Page::Main {
+        if within(0.0, 0.0, 170.0, HEADER_H) {
+            return Some(ControlHit::Back);
+        }
+        // Only pages that have a switch (or "Clear all") there.
+        if matches!(page, Page::Wifi | Page::Bluetooth | Page::Notifications)
+            && within(K::OPEN_WIDTH - 112.0, 8.0, 100.0, HEADER_H - 16.0)
+        {
+            return Some(ControlHit::Switch);
+        }
+        if within(0.0, FOOTER_Y, K::OPEN_WIDTH, FOOTER_H) {
+            return Some(ControlHit::Footer);
+        }
+        if !within(0.0, HEADER_H, K::OPEN_WIDTH, FOOTER_Y - HEADER_H) {
+            return None;
+        }
+        if page == Page::Notifications {
+            let row = ((cy - HEADER_H) / NOTICE_H) as usize;
+            let low = cy - HEADER_H - NOTICE_H * row as f32 >= 30.0;
+            return Some(if low && cx >= K::OPEN_WIDTH - PAD - 36.0 {
+                ControlHit::Dismiss(row)
+            } else {
+                ControlHit::Row(row)
+            });
+        }
+        let row = ((cy - HEADER_H) / ROW_H) as usize;
+        let pill = match page {
+            Page::Wifi => cx >= DISCONNECT.0 - 4.0,
+            Page::Apps => cx >= K::OPEN_WIDTH - PAD - MORE_W - 4.0,
+            _ => false,
+        };
+        return Some(if pill {
+            ControlHit::Disconnect(row)
+        } else {
+            ControlHit::Row(row)
+        });
+    }
+    for (i, (l, t, w)) in SLOTS.into_iter().enumerate() {
+        if within(l, t, w, TILE_H) {
+            let icon = cx < l + ICON_ZONE;
+            return Some(match (i, icon) {
+                (WIFI, true) => ControlHit::WifiToggle,
+                (WIFI, false) => ControlHit::WifiList,
+                (BLUETOOTH, true) => ControlHit::BluetoothToggle,
+                (BLUETOOTH, false) => ControlHit::BluetoothList,
+                (MIC, _) => ControlHit::Mic,
+                (AWAKE, _) => ControlHit::Awake,
+                (LOCK, _) => ControlHit::Lock,
+                (SNIP, _) => ControlHit::Snip,
+                _ => ControlHit::Settings,
+            });
+        }
+    }
+    for i in 0..3 {
+        let bx = RIGHT_X + COL * 0.5 + (i as f32 - 1.0) * MEDIA_BUTTON_DX;
+        let half = MEDIA_BUTTON * 0.5;
+        if within(
+            bx - half,
+            PAD + MEDIA_BUTTON_Y - half,
+            MEDIA_BUTTON,
+            MEDIA_BUTTON,
+        ) {
+            return Some(ControlHit::Media(i));
+        }
+    }
+    for (slider, y0) in [Slider::Brightness, Slider::Volume].into_iter().zip(CARD_Y) {
+        // The lower half of the card, so the thin track is easy to grab.
+        if within(TRACK_X - 6.0, y0 + 24.0, TRACK_W + 12.0, CARD_H - 24.0) {
+            return Some(ControlHit::Track(slider, slider_value(x)));
+        }
+        if slider == Slider::Volume && within(PAD, y0 + 24.0, 38.0, CARD_H - 24.0) {
+            return Some(ControlHit::Mute);
+        }
+    }
+    None
+}
+
+/// The area to light up under the pointer for a hit, in DIPs from the open
+/// shape's corner: (x, y, width, height, corner radius). `rows` is how many
+/// list rows exist on the page.
+pub fn hover_rect(page: Page, hit: ControlHit, rows: usize) -> Option<(f32, f32, f32, f32, f32)> {
+    let wide = K::OPEN_WIDTH - PAD * 2.0;
+    if let (Page::Main, Some(i)) = (page, hit.tile()) {
+        let (x, y, w) = SLOTS[i];
+        return Some((x, y, w, TILE_H, TILE_H * 0.5));
+    }
+    Some(match (page, hit) {
+        (Page::Main, ControlHit::Media(i)) => (
+            RIGHT_X + COL * 0.5 + (i as f32 - 1.0) * MEDIA_BUTTON_DX - MEDIA_BUTTON * 0.5,
+            PAD + MEDIA_BUTTON_Y - MEDIA_BUTTON * 0.5,
+            MEDIA_BUTTON,
+            MEDIA_BUTTON,
+            12.0,
+        ),
+        (Page::Main, ControlHit::Mute) => (
+            PAD + 9.0,
+            CARD_Y[1] + TRACK_DY + TRACK_H * 0.5 - 15.0,
+            30.0,
+            30.0,
+            10.0,
+        ),
+        (Page::Main, _) => return None,
+        (Page::Calendar, ControlHit::Month(delta)) => (
+            CAL_NAV_X[usize::from(delta > 0)],
+            CAL_MONTH_Y,
+            CAL_NAV,
+            CAL_NAV,
+            10.0,
+        ),
+        (Page::Calendar, ControlHit::Today) => (PAD, 10.0, wide, CAL_TOP_H - 18.0, 18.0),
+        (Page::Calendar, ControlHit::Footer) => (PAD, FOOTER_Y + 5.0, wide, 30.0, 10.0),
+        (Page::Calendar, _) => return None,
+        (Page::Sound, ControlHit::Mute) => (KNOB_ICON.0, SOUND_TRACK_Y - 16.0, 34.0, 32.0, 10.0),
+        (Page::Sound, ControlHit::Pick(input)) => (
+            PAD,
+            if input { MIC_CAP_Y } else { OUT_CAP_Y } - 5.0,
+            wide,
+            24.0,
+            8.0,
+        ),
+        (Page::Sound, ControlHit::Mic) => (KNOB_ICON.0, MIC_TRACK_Y - 16.0, 34.0, 32.0, 10.0),
+        (Page::Sound, ControlHit::AppMute(i)) if i < rows => (
+            PAD,
+            APP_Y0 + APP_H * i as f32 + 4.0,
+            APP_NAME_W + 8.0,
+            APP_H - 8.0,
+            10.0,
+        ),
+        (Page::Sound | Page::Battery, ControlHit::Footer) => {
+            (PAD, FOOTER_Y + 5.0, wide, 30.0, 10.0)
+        }
+        (Page::Sound | Page::Battery, ControlHit::Back) => (10.0, 12.0, 32.0, 32.0, 10.0),
+        (Page::Sound | Page::Battery, _) => return None,
+        (_, ControlHit::Back) => (10.0, 12.0, 32.0, 32.0, 10.0),
+        (Page::Notifications, ControlHit::Switch) if rows > 0 => {
+            (CLEAR.0, CLEAR.1, CLEAR.2, CLEAR.3, CLEAR.3 * 0.5)
+        }
+        (Page::Notifications, ControlHit::Row(i)) if i < rows => (
+            PAD,
+            HEADER_H + NOTICE_H * i as f32 + 4.0,
+            wide,
+            NOTICE_H - 8.0,
+            18.0,
+        ),
+        (Page::Apps, ControlHit::Disconnect(i)) if i < rows => (
+            K::OPEN_WIDTH - PAD - MORE_W,
+            HEADER_H + ROW_H * i as f32 + 5.0,
+            MORE_W,
+            ROW_H - 10.0,
+            (ROW_H - 10.0) * 0.5,
+        ),
+        (Page::Wifi, ControlHit::Disconnect(i)) if i < rows => (
+            PAD,
+            HEADER_H + ROW_H * i as f32 + 2.0,
+            wide,
+            ROW_H - 4.0,
+            11.0,
+        ),
+        (Page::Notifications, ControlHit::Dismiss(i)) if i < rows => (
+            K::OPEN_WIDTH - PAD - 33.0,
+            HEADER_H + NOTICE_H * i as f32 + 33.0,
+            24.0,
+            24.0,
+            12.0,
+        ),
+        (
+            Page::Wifi | Page::Bluetooth | Page::Output | Page::Input | Page::Apps,
+            ControlHit::Row(i),
+        ) if i < rows => (
+            PAD,
+            HEADER_H + ROW_H * i as f32 + 2.0,
+            wide,
+            ROW_H - 4.0,
+            11.0,
+        ),
+        (_, ControlHit::Footer) => (PAD, FOOTER_Y + 5.0, wide, 30.0, 10.0),
+        _ => return None,
+    })
+}
+
+const NAME: TextStyle = TextStyle {
+    size: 13.0,
+    weight: 600,
+    tabular: false,
+};
+const SMALL: TextStyle = TextStyle {
+    size: 11.5,
+    weight: 400,
+    tabular: false,
+};
+const HEAD: TextStyle = TextStyle {
+    size: 14.5,
+    weight: 600,
+    tabular: false,
+};
+const ROW: TextStyle = TextStyle {
+    size: 13.0,
+    weight: 400,
+    tabular: false,
+};
+
+/// Four bars; as many lit as the signal deserves.
+fn signal_bars(p: &Painter, x: f32, cy: f32, signal: u8, t: Theme) {
+    let lit = 1 + usize::from(signal >= 35) + usize::from(signal >= 60) + usize::from(signal >= 80);
+    for i in 0..4 {
+        let bar = 4.0 + i as f32 * 3.0;
+        let ink = if i < lit {
+            t.text
+        } else {
+            t.text.with_alpha(0.22)
+        };
+        p.fill_round_rect(x + i as f32 * 4.5, cy + 6.5 - bar, 3.0, bar, 1.0, ink);
+    }
+}
+
+/// A tile's plate: a soft fill with a faint rim.
+fn plate(p: &Painter, w: f32, h: f32, r: f32, t: Theme) {
+    p.fill_round_rect(0.0, 0.0, w, h, r, t.text.with_alpha(0.075));
+    p.stroke_round_rect(
+        0.5,
+        0.5,
+        w - 1.0,
+        h - 1.0,
+        r - 0.5,
+        1.0,
+        t.text.with_alpha(0.07),
+    );
+}
+
+/// The round icon of a tile: bright when on.
+fn disc(p: &Painter, cx: f32, cy: f32, icon: char, state: Toggle, t: Theme) -> Result<()> {
+    let (fill, ink) = match state {
+        Toggle::On => (t.text, t.surface),
+        Toggle::Off => (t.text.with_alpha(0.14), t.text),
+        Toggle::Unavailable => (t.text.with_alpha(0.07), t.text_dim.with_alpha(0.6)),
+    };
+    p.fill_circle(cx, cy, 21.0, fill);
+    p.icon(icon, cx, cy, 18.0, ink)
+}
+
+/// A pill tile: icon, name, and one line of state under it.
+fn tile(p: &Painter, icon: char, label: &str, line: &str, state: Toggle, t: Theme) -> Result<()> {
+    plate(p, COL, TILE_H, TILE_H * 0.5, t);
+    disc(p, 32.0, TILE_H * 0.5, icon, state, t)?;
+    let wide = COL - 62.0 - 12.0;
+    let ink = if state == Toggle::Unavailable {
+        t.text_dim
+    } else {
+        t.text
+    };
+    if line.is_empty() {
+        let (_, th) = p.measure(label, NAME)?;
+        return p.text(label, 62.0, (TILE_H - th) * 0.5, NAME, wide, ink);
+    }
+    p.text(label, 62.0, 14.0, NAME, wide, ink)?;
+    p.text(line, 62.0, 33.0, SMALL, wide, t.text_dim)
+}
+
+fn draw_calendar(p: &Painter, s: &ControlView, t: Theme) -> Result<()> {
+    let c = &s.calendar;
+    let wide = K::OPEN_WIDTH - PAD * 2.0;
+    let rule = |y: f32| p.fill_round_rect(PAD, y, wide, 1.0, 0.5, t.text.with_alpha(0.10));
+    // Today, large.
+    let big = TextStyle {
+        size: 24.0,
+        weight: 600,
+        tabular: true,
+    };
+    p.text(&c.weekday, PAD + 10.0, 16.0, SMALL, 180.0, t.accent)?;
+    p.text(&c.date, PAD + 10.0, 34.0, big, 220.0, t.text)?;
+    let (tw, _) = p.measure(&c.time, big)?;
+    p.text(
+        &c.time,
+        PAD + wide - 10.0 - tw,
+        34.0,
+        big,
+        f32::INFINITY,
+        t.text_dim,
+    )?;
+    rule(CAL_TOP_H);
+    // The month on show, and the arrows.
+    let (_, th) = p.measure(&c.title, HEAD)?;
+    p.text(
+        &c.title,
+        PAD + 10.0,
+        CAL_MONTH_Y + (CAL_NAV - th) * 0.5,
+        HEAD,
+        200.0,
+        t.text,
+    )?;
+    for (x, forward) in CAL_NAV_X.into_iter().zip([false, true]) {
+        let (cx, cy) = (x + CAL_NAV * 0.5, CAL_MONTH_Y + CAL_NAV * 0.5);
+        let dx = if forward { 2.6 } else { -2.6 };
+        p.path(
+            &[
+                Seg::Move(cx - dx, cy - 5.2),
+                Seg::Line(cx + dx, cy),
+                Seg::Line(cx - dx, cy + 5.2),
+            ],
+            false,
+            1.6,
+            t.text_dim,
+        )?;
+    }
+    for (i, name) in c.day_names.iter().enumerate() {
+        let (w, _) = p.measure(name, SMALL)?;
+        let x = PAD + CAL_CELL_W * (i as f32 + 0.5) - w * 0.5;
+        p.text(name, x, CAL_NAMES_Y, SMALL, f32::INFINITY, t.text_dim)?;
+    }
+    let day = TextStyle {
+        size: 13.0,
+        weight: 500,
+        tabular: true,
+    };
+    for (i, (y, m, d)) in island_core::calendar::grid(c.year, c.month, c.first_day)
+        .into_iter()
+        .enumerate()
+    {
+        let cx = PAD + CAL_CELL_W * ((i % 7) as f32 + 0.5);
+        let cy = CAL_GRID_Y + CAL_CELL_H * ((i / 7) as f32 + 0.5);
+        let today = (y, m, d) == c.today;
+        let ink = if today {
+            p.fill_circle(cx, cy, 16.0, t.accent);
+            t.surface
+        } else if m == c.month {
+            t.text
+        } else {
+            t.text.with_alpha(0.26)
+        };
+        let label = d.to_string();
+        let (w, h) = p.measure(&label, day)?;
+        p.text(&label, cx - w * 0.5, cy - h * 0.5, day, f32::INFINITY, ink)?;
+    }
+    rule(FOOTER_Y);
+    p.text(
+        "Date & time settings\u{2026}",
+        PAD + 6.0,
+        FOOTER_Y + 11.0,
+        ROW,
+        240.0,
+        t.text,
+    )
+}
+
+/// The sound and battery pages: one large reading and its control.
+fn draw_reading(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
+    let wide = K::OPEN_WIDTH - PAD * 2.0;
+    let rule = |y: f32| p.fill_round_rect(PAD, y, wide, 1.0, 0.5, t.text.with_alpha(0.10));
+    let big = TextStyle {
+        size: 34.0,
+        weight: 600,
+        tabular: true,
+    };
+    p.icon(glyph::BACK, 26.0, 28.0, 12.0, t.text_dim)?;
+    rule(HEADER_H - 5.0);
+    rule(FOOTER_Y);
+    let footer = |text: &str| p.text(text, PAD + 6.0, FOOTER_Y + 11.0, ROW, 260.0, t.text);
+    if page == Page::Sound {
+        p.text("Sound", 42.0, 17.0, HEAD, 160.0, t.text)?;
+        let Some((level, muted)) = s.volume else {
+            p.text(
+                "No output device",
+                PAD + 6.0,
+                HEADER_H + 10.0,
+                ROW,
+                wide,
+                t.text_dim,
+            )?;
+            return footer("Sound settings\u{2026}");
+        };
+        let caption = |label: &str, name: &str, y: f32| -> Result<()> {
+            p.text(label, PAD + 6.0, y, SMALL, 110.0, t.text_dim)?;
+            if !name.is_empty() {
+                // The name opens the list of devices: a small arrow says so.
+                let (w, h) = p.measure(name, SMALL)?;
+                let w = w.min(wide - 126.0);
+                p.text(name, PAD + wide - 20.0 - w, y, SMALL, w + 1.0, t.text)?;
+                let (aw, ah) = p.measure("\u{203A}", ROW)?;
+                p.text(
+                    "\u{203A}",
+                    PAD + wide - 6.0 - aw,
+                    y + (h - ah) * 0.5 - 1.0,
+                    ROW,
+                    f32::INFINITY,
+                    t.text_dim,
+                )?;
+            }
+            Ok(())
+        };
+        // A slider: track, fill, knob and the reading at its right.
+        let level_row = |x: f32, w: f32, y: f32, level: f32, muted: bool| -> Result<()> {
+            let shown = if muted { 0.0 } else { level.clamp(0.0, 1.0) };
+            let ink = if muted { t.text_dim } else { t.text };
+            p.fill_round_rect(x, y - 3.0, w, 6.0, 3.0, t.text.with_alpha(0.16));
+            p.fill_round_rect(x, y - 3.0, (w * shown).max(6.0), 6.0, 3.0, ink);
+            p.fill_circle(x + w * shown, y, 7.0, ink);
+            let reading = if muted {
+                "Off".to_owned()
+            } else {
+                format!("{}%", (level * 100.0).round() as u32)
+            };
+            let (rw, rh) = p.measure(&reading, SMALL)?;
+            p.text(
+                &reading,
+                PAD + wide - 4.0 - rw,
+                y - rh * 0.5,
+                SMALL,
+                f32::INFINITY,
+                t.text_dim,
+            )
+        };
+        caption("Output", &s.sound.output, OUT_CAP_Y)?;
+        let icon = if muted { glyph::MUTE } else { glyph::VOLUME };
+        let ink = if muted { t.accent } else { t.text };
+        p.icon(icon, PAD + 17.0, SOUND_TRACK_Y, 14.0, ink)?;
+        level_row(TRACK_X, TRACK_W, SOUND_TRACK_Y, level, muted)?;
+        rule(MIC_CAP_Y - 10.0);
+        caption("Microphone", &s.sound.input, MIC_CAP_Y)?;
+        match s.sound.mic {
+            Some((level, muted)) => {
+                let ink = if muted { t.accent } else { t.text };
+                p.icon(glyph::MIC, PAD + 17.0, MIC_TRACK_Y, 14.0, ink)?;
+                level_row(TRACK_X, TRACK_W, MIC_TRACK_Y, level, muted)?;
+            }
+            None => p.text(
+                "No microphone",
+                PAD + 6.0,
+                MIC_TRACK_Y - 9.0,
+                ROW,
+                wide,
+                t.text_dim,
+            )?,
+        }
+        rule(APPS_CAP_Y - 10.0);
+        caption("Apps", "", APPS_CAP_Y)?;
+        if s.sound.apps.is_empty() {
+            p.text(
+                "No app is playing sound",
+                PAD + 6.0,
+                APP_Y0 + 10.0,
+                ROW,
+                wide,
+                t.text_dim,
+            )?;
+        }
+        for (i, (name, level, muted)) in s.sound.apps.iter().take(MAX_APPS).enumerate() {
+            let y = APP_Y0 + APP_H * (i as f32 + 0.5);
+            let ink = if *muted { t.text_dim } else { t.text };
+            let (_, th) = p.measure(name, ROW)?;
+            p.text(name, PAD + 6.0, y - th * 0.5, ROW, APP_NAME_W - 4.0, ink)?;
+            level_row(APP_TRACK_X, APP_TRACK_W, y, *level, *muted)?;
+        }
+        return footer("Sound settings\u{2026}");
+    }
+    p.text("Battery", 42.0, 17.0, HEAD, 160.0, t.text)?;
+    let Some((percent, charging, on_ac)) = s.battery else {
+        p.text(
+            "This PC has no battery",
+            PAD + 6.0,
+            HEADER_H + 10.0,
+            ROW,
+            wide,
+            t.text_dim,
+        )?;
+        return footer("Power settings\u{2026}");
+    };
+    let reading = percent.map_or("\u{2013}".to_owned(), |pc| format!("{pc}%"));
+    p.text(&reading, PAD + 8.0, BIG_Y, big, wide, t.text)?;
+    let state = match (charging, on_ac) {
+        (true, _) => "Charging",
+        (false, true) => "Plugged in",
+        (false, false) => "On battery",
+    };
+    let (sw, _) = p.measure(state, ROW)?;
+    let ink = if charging { t.accent } else { t.text_dim };
+    p.text(
+        state,
+        PAD + wide - 8.0 - sw,
+        BIG_Y + 20.0,
+        ROW,
+        f32::INFINITY,
+        ink,
+    )?;
+    let (x, y, w, h) = (PAD + 8.0, BATTERY_BAR_Y, wide - 16.0, 14.0);
+    p.fill_round_rect(x, y, w, h, 7.0, t.text.with_alpha(0.14));
+    if let Some(pc) = percent {
+        let fill = (w * f32::from(pc.min(100)) / 100.0).max(h);
+        p.fill_round_rect(x, y, fill, h, 7.0, if charging { t.accent } else { t.text });
+    }
+    footer("Power settings\u{2026}")
+}
+
+fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
+    if page == Page::Calendar {
+        return draw_calendar(p, s, t);
+    }
+    if matches!(page, Page::Sound | Page::Battery) {
+        return draw_reading(p, page, s, t);
+    }
+    let wide = K::OPEN_WIDTH - PAD * 2.0 - 12.0;
+    let rule = |y: f32| {
+        p.fill_round_rect(
+            PAD,
+            y,
+            K::OPEN_WIDTH - PAD * 2.0,
+            1.0,
+            0.5,
+            t.text.with_alpha(0.10),
+        );
+    };
+    let message = |text: &str| p.text(text, PAD + 6.0, HEADER_H + 10.0, ROW, wide, t.text_dim);
+    p.icon(glyph::BACK, 26.0, 28.0, 12.0, t.text_dim)?;
+    rule(HEADER_H - 5.0);
+    rule(FOOTER_Y);
+    let footer = |text: &str| p.text(text, PAD + 6.0, FOOTER_Y + 11.0, ROW, 220.0, t.text);
+    let note = || -> Result<()> {
+        if s.note.is_empty() {
+            return Ok(());
+        }
+        let (w, _) = p.measure(&s.note, SMALL)?;
+        let w = w.min(130.0);
+        p.text(
+            &s.note,
+            K::OPEN_WIDTH - PAD - 6.0 - w,
+            FOOTER_Y + 13.0,
+            SMALL,
+            130.0,
+            t.accent,
+        )
+    };
+
+    if page == Page::Notifications {
+        p.text("Notifications", 42.0, 17.0, HEAD, 180.0, t.text)?;
+        match &s.notices {
+            NoticeList::Loading => message("Reading notifications\u{2026}")?,
+            NoticeList::Unavailable => message("Notifications can't be read right now")?,
+            NoticeList::NoAccess => {
+                message("Notification access is off for this app.")?;
+                return footer("Open notification settings\u{2026}");
+            }
+            NoticeList::Rows(rows, _) if rows.is_empty() => message("No notifications")?,
+            NoticeList::Rows(rows, total) => {
+                // "Clear all": a pill, well inside the rounded corner.
+                let (cx, cy, cw, ch) = CLEAR;
+                p.fill_round_rect(cx, cy, cw, ch, ch * 0.5, t.text.with_alpha(0.09));
+                let label = TextStyle {
+                    weight: 600,
+                    ..SMALL
+                };
+                let (w, h) = p.measure("Clear all", label)?;
+                p.text(
+                    "Clear all",
+                    cx + (cw - w) * 0.5,
+                    cy + (ch - h) * 0.5,
+                    label,
+                    f32::INFINITY,
+                    t.text,
+                )?;
+                for (i, n) in rows.iter().take(MAX_NOTICES).enumerate() {
+                    let y = HEADER_H + NOTICE_H * i as f32;
+                    let card_w = K::OPEN_WIDTH - PAD * 2.0;
+                    p.fill_round_rect(
+                        PAD,
+                        y + 4.0,
+                        card_w,
+                        NOTICE_H - 8.0,
+                        18.0,
+                        t.text.with_alpha(0.06),
+                    );
+                    // The app's own icon; without one, its initial.
+                    let (ix, iy) = (PAD + 14.0, y + (NOTICE_H - NOTICE_ICON) * 0.5);
+                    let drawn = n.icon.as_ref().is_some_and(|icon| match icon {
+                        IconImage::Encoded(bytes) => p.image(bytes, ix, iy, NOTICE_ICON),
+                        IconImage::Pixels(w, h, bgra) => {
+                            p.pixels(*w, *h, bgra, ix, iy, NOTICE_ICON)
+                        }
+                    });
+                    if !drawn {
+                        p.fill_round_rect(
+                            ix,
+                            iy,
+                            NOTICE_ICON,
+                            NOTICE_ICON,
+                            9.0,
+                            t.accent.with_alpha(0.18),
+                        );
+                        let initial: String = n
+                            .app
+                            .chars()
+                            .find(|c| c.is_alphanumeric())
+                            .map(|c| c.to_uppercase().collect())
+                            .unwrap_or_default();
+                        if initial.is_empty() {
+                            p.icon(
+                                glyph::BELL,
+                                ix + NOTICE_ICON * 0.5,
+                                iy + NOTICE_ICON * 0.5,
+                                15.0,
+                                t.accent,
+                            )?;
+                        } else {
+                            let (w, h) = p.measure(&initial, HEAD)?;
+                            p.text(
+                                &initial,
+                                ix + (NOTICE_ICON - w) * 0.5,
+                                iy + (NOTICE_ICON - h) * 0.5,
+                                HEAD,
+                                f32::INFINITY,
+                                t.accent,
+                            )?;
+                        }
+                    }
+                    // Title and age share the first line; the text is below.
+                    let tx = ix + NOTICE_ICON + 12.0;
+                    let right = PAD + card_w - 14.0;
+                    let (aw, _) = p.measure(&n.age, SMALL)?;
+                    p.text(
+                        &n.age,
+                        right - aw,
+                        y + 15.0,
+                        SMALL,
+                        f32::INFINITY,
+                        t.text_dim,
+                    )?;
+                    let (title, body) = match (n.title.is_empty(), n.body.is_empty()) {
+                        (false, false) => (n.title.as_str(), n.body.as_str()),
+                        (false, true) => (n.title.as_str(), n.app.as_str()),
+                        (true, false) => (n.app.as_str(), n.body.as_str()),
+                        (true, true) => (n.app.as_str(), ""),
+                    };
+                    let title_style = TextStyle { weight: 600, ..ROW };
+                    p.text(
+                        title,
+                        tx,
+                        y + 14.0,
+                        title_style,
+                        right - aw - 10.0 - tx,
+                        t.text,
+                    )?;
+                    p.text(body, tx, y + 36.0, SMALL, right - 26.0 - tx, t.text_dim)?;
+                    p.icon(glyph::CLOSE, right - 7.0, y + 45.0, 8.0, t.text_dim)?;
+                }
+                if *total > MAX_NOTICES {
+                    // Where the list is scrolled to: a thumb, and a count.
+                    let (track_y, track_h) = (HEADER_H + 6.0, NOTICE_H * MAX_NOTICES as f32 - 12.0);
+                    let thumb_h = (track_h * MAX_NOTICES as f32 / *total as f32).max(24.0);
+                    let most = (*total - MAX_NOTICES) as f32;
+                    let at = (s.notice_scroll as f32 / most).clamp(0.0, 1.0);
+                    p.fill_round_rect(
+                        K::OPEN_WIDTH - 7.0,
+                        track_y + (track_h - thumb_h) * at,
+                        3.0,
+                        thumb_h,
+                        1.5,
+                        t.text.with_alpha(0.22),
+                    );
+                    let first = s.notice_scroll.min(*total - 1) + 1;
+                    let last = (s.notice_scroll + MAX_NOTICES).min(*total);
+                    let more = format!("{first}\u{2013}{last} of {total}");
+                    let (w, _) = p.measure(&more, SMALL)?;
+                    p.text(
+                        &more,
+                        K::OPEN_WIDTH - PAD - 6.0 - w,
+                        FOOTER_Y + 13.0,
+                        SMALL,
+                        f32::INFINITY,
+                        t.text_dim,
+                    )?;
+                }
+            }
+        }
+        return footer("Notification settings\u{2026}");
+    }
+
+    if matches!(page, Page::Output | Page::Input) {
+        let (title, rows, none) = if page == Page::Output {
+            ("Output", &s.sound.outputs, "No output device")
+        } else {
+            ("Microphone", &s.sound.inputs, "No microphone")
+        };
+        p.text(title, 42.0, 17.0, HEAD, 200.0, t.text)?;
+        if rows.is_empty() {
+            message(none)?;
+        }
+        for (i, (name, default)) in rows.iter().take(MAX_ROWS).enumerate() {
+            let y = HEADER_H + ROW_H * i as f32;
+            let (_, th) = p.measure(name, ROW)?;
+            let ink = if *default { t.text } else { t.text_dim };
+            p.text(
+                name,
+                PAD + 6.0,
+                y + (ROW_H - th) * 0.5,
+                ROW,
+                wide - 30.0,
+                ink,
+            )?;
+            if *default {
+                p.icon(
+                    glyph::CHECK,
+                    K::OPEN_WIDTH - PAD - 16.0,
+                    y + ROW_H * 0.5,
+                    11.0,
+                    t.accent,
+                )?;
+            }
+        }
+        note()?;
+        return footer("Sound settings\u{2026}");
+    }
+    if page == Page::Apps {
+        p.text("Background apps", 42.0, 17.0, HEAD, 220.0, t.text)?;
+        if s.apps.is_empty() {
+            message("Nothing is running in the background")?;
+        }
+        for (i, app) in s.apps.iter().take(MAX_ROWS).enumerate() {
+            let cy = HEADER_H + ROW_H * (i as f32 + 0.5);
+            let (ix, iy) = (PAD + 6.0, cy - 10.0);
+            let drawn = match &app.icon {
+                Some(IconImage::Encoded(bytes)) => p.image(bytes, ix, iy, 20.0),
+                Some(IconImage::Pixels(w, h, bgra)) => p.pixels(*w, *h, bgra, ix, iy, 20.0),
+                None => false,
+            };
+            if !drawn {
+                p.fill_round_rect(ix, iy, 20.0, 20.0, 6.0, t.text.with_alpha(0.12));
+            }
+            let (_, th) = p.measure(&app.name, ROW)?;
+            p.text(
+                &app.name,
+                PAD + 36.0,
+                cy - th * 0.5,
+                ROW,
+                wide - 140.0,
+                t.text,
+            )?;
+            // The "more" button at the right opens the row's menu.
+            let bx = K::OPEN_WIDTH - PAD - MORE_W * 0.5;
+            for dx in [-5.0, 0.0, 5.0] {
+                p.fill_round_rect(bx + dx - 1.5, cy - 1.5, 3.0, 3.0, 1.5, t.text_dim);
+            }
+        }
+        // The open row menu, over the rows.
+        if let Some(row) = s.apps_armed.filter(|r| *r < s.apps.len().min(MAX_ROWS)) {
+            let (mx, my, mw, mh) = app_menu_rect(row);
+            p.fill_round_rect(mx - 1.0, my - 1.0, mw + 2.0, mh + 2.0, 13.0, t.edge);
+            p.fill_round_rect(mx, my, mw, mh, 12.0, t.chip);
+            for (k, label) in APP_MENU.iter().enumerate() {
+                let iy = my + MENU_PAD + MENU_ITEM_H * k as f32;
+                if s.apps_menu_hot == Some(k) {
+                    p.fill_round_rect(
+                        mx + 4.0,
+                        iy + 1.0,
+                        mw - 8.0,
+                        MENU_ITEM_H - 2.0,
+                        8.0,
+                        t.text.with_alpha(0.10),
+                    );
+                }
+                let ink = if k == 2 {
+                    crate::theme::Rgba::rgb(0xFF6B6B)
+                } else {
+                    t.text
+                };
+                let (_, th) = p.measure(label, ROW)?;
+                p.text(
+                    label,
+                    mx + 14.0,
+                    iy + (MENU_ITEM_H - th) * 0.5,
+                    ROW,
+                    mw - 28.0,
+                    ink,
+                )?;
+            }
+        }
+        note()?;
+        return footer("Task Manager\u{2026}");
+    }
+    let wifi = page == Page::Wifi;
+    let (title, toggle) = if wifi {
+        ("Wi-Fi", s.wifi)
+    } else {
+        ("Bluetooth", s.bluetooth)
+    };
+    p.text(title, 42.0, 17.0, HEAD, 160.0, t.text)?;
+    // On / off switch.
+    let on = toggle == Toggle::On;
+    let track = if on {
+        t.accent
+    } else {
+        t.text.with_alpha(0.18)
+    };
+    p.fill_round_rect(SWITCH_X, 17.0, SWITCH_W, 22.0, 11.0, track);
+    let knob = if on {
+        SWITCH_X + SWITCH_W - 11.0
+    } else {
+        SWITCH_X + 11.0
+    };
+    p.fill_circle(knob, 28.0, 8.0, if on { t.surface } else { t.text });
+
+    let mut foot = if wifi {
+        "Wi-Fi settings\u{2026}"
+    } else {
+        "Bluetooth settings\u{2026}"
+    };
+    if toggle != Toggle::On {
+        message(match (wifi, toggle) {
+            (_, Toggle::Unavailable) => "Not available on this PC",
+            (true, _) => "Wi-Fi is off",
+            (false, _) => "Bluetooth is off",
+        })?;
+    } else if wifi {
+        match &s.networks {
+            NetworkList::Loading => message("Looking for networks\u{2026}")?,
+            NetworkList::Unavailable => message("Networks can't be listed right now")?,
+            NetworkList::NeedsLocation => {
+                message("Windows only lists networks for apps")?;
+                p.text(
+                    "allowed to use location.",
+                    PAD + 6.0,
+                    HEADER_H + 29.0,
+                    ROW,
+                    wide,
+                    t.text_dim,
+                )?;
+                foot = "Open location settings\u{2026}";
+            }
+            NetworkList::Rows(rows) if rows.is_empty() => message("No networks found")?,
+            NetworkList::Rows(rows) => {
+                for (i, n) in rows.iter().take(MAX_ROWS).enumerate() {
+                    let cy = HEADER_H + ROW_H * (i as f32 + 0.5);
+                    if n.connected {
+                        p.fill_round_rect(
+                            PAD,
+                            cy - 16.0,
+                            K::OPEN_WIDTH - PAD * 2.0,
+                            32.0,
+                            11.0,
+                            t.accent.with_alpha(0.14),
+                        );
+                    }
+                    signal_bars(p, PAD + 10.0, cy, n.signal, t);
+                    let ink = if n.known || n.connected {
+                        t.text
+                    } else {
+                        t.text.with_alpha(0.72)
+                    };
+                    let room = if n.connected { 140.0 } else { 80.0 };
+                    p.text(&n.name, PAD + 38.0, cy - 9.5, ROW, wide - room, ink)?;
+                    let right = K::OPEN_WIDTH - PAD - 16.0;
+                    if n.connected {
+                        let (x, w, h) = DISCONNECT;
+                        p.fill_round_rect(x, cy - h * 0.5, w, h, h * 0.5, t.text.with_alpha(0.12));
+                        let (tw, th) = p.measure("Disconnect", SMALL)?;
+                        p.text(
+                            "Disconnect",
+                            x + (w - tw) * 0.5,
+                            cy - th * 0.5,
+                            SMALL,
+                            f32::INFINITY,
+                            t.text,
+                        )?;
+                    } else if n.secured {
+                        p.icon(glyph::LOCK, right, cy, 11.0, t.text_dim)?;
+                    }
+                }
+            }
+        }
+    } else if s.devices.is_empty() {
+        message("No paired devices")?;
+    } else {
+        for (i, d) in s.devices.iter().take(MAX_ROWS).enumerate() {
+            let cy = HEADER_H + ROW_H * (i as f32 + 0.5);
+            let ink = if d.connected { t.accent } else { t.text_dim };
+            let alpha = if d.connected { 0.18 } else { 0.10 };
+            p.fill_circle(PAD + 18.0, cy, 12.0, ink.with_alpha(alpha));
+            p.icon(glyph::BLUETOOTH, PAD + 18.0, cy, 12.0, ink)?;
+            p.text(&d.name, PAD + 38.0, cy - 9.5, ROW, wide - 120.0, t.text)?;
+            let state = if d.connected {
+                "Connected"
+            } else {
+                "Not connected"
+            };
+            let (w, _) = p.measure(state, SMALL)?;
+            p.text(
+                state,
+                K::OPEN_WIDTH - PAD - 8.0 - w,
+                cy - 8.0,
+                SMALL,
+                f32::INFINITY,
+                ink,
+            )?;
+        }
+    }
+    footer(foot)?;
+    note()
+}
+
+struct SliderVisuals {
+    fill: SpriteVisual,
+    value: f32,
+}
+
+pub struct ControlScene {
+    c: Compositor,
+    theme: Theme,
+    scale: f32,
+    root: ContainerVisual,
+    /// Everything that fades and scales when the drop-down opens or closes.
+    pop: ContainerVisual,
+    /// Outline that reveals the drop-down, its full size, and the window x
+    /// of the bar item it grows out of.
+    reveal: windows::UI::Composition::CompositionRoundedRectangleGeometry,
+    full: windows_numerics::Vector2,
+    origin: f32,
+    /// Place inside the window, and the way it last moved (-1 left, 1 right).
+    shift: f32,
+    slide: f32,
+    /// Reduced motion and time scale, as last given to `show`.
+    pace: (bool, f32),
+    growing: bool,
+    shown: bool,
+    fade: ContainerVisual,
+    layers: Layers,
+    state: Rc<RefCell<ControlView>>,
+    page: Rc<Cell<Page>>,
+    main: ContainerVisual,
+    list: ContainerVisual,
+    tiles: Vec<(ContainerVisual, usize)>,
+    pressed: Option<usize>,
+    sliders: Vec<SliderVisuals>,
+    card_layers: [usize; 2],
+    media_layer: usize,
+    list_layer: usize,
+    hover: windows::UI::Composition::ShapeVisual,
+    hover_shape: windows::UI::Composition::CompositionRoundedRectangleGeometry,
+    hovered: Option<ControlHit>,
+    /// The highlight is showing somewhere (so the next move glides).
+    hover_lit: bool,
+}
+
+impl ControlScene {
+    pub fn new(gfx: &Rc<Gfx>, motion: &Rc<Motion>, scale: f32, open: bool) -> Result<Self> {
+        let c = motion.compositor().clone();
+        let t = Theme::DARK;
+        let size = v2(K::WINDOW_WIDTH, K::WINDOW_HEIGHT);
+        let root = c.CreateContainerVisual()?;
+        root.SetSize(size)?;
+        root.SetScale(uniform_scale(scale))?;
+        let fade = c.CreateContainerVisual()?;
+        fade.SetSize(size)?;
+        root.Children()?.InsertAtTop(&fade)?;
+        let panel = c.CreateContainerVisual()?;
+        panel.SetSize(size)?;
+        fade.Children()?.InsertAtTop(&panel)?;
+        // Hidden until shown.
+        panel.SetOpacity(if open { 1.0 } else { 0.0 })?;
+        // The drop-down is revealed by an outline that grows out of the bar
+        // item above it. Only the outline moves: nothing inside is scaled.
+        // A geometric clip, not a layer (see the note on `shade`).
+        let reveal = c.CreateRoundedRectangleGeometry()?;
+        let origin = size.x * 0.5;
+        if open {
+            reveal.SetSize(size)?;
+            reveal.SetCornerRadius(v2(FULL_RADIUS, FULL_RADIUS))?;
+        } else {
+            reveal.SetOffset(v2(origin - SEED.0 * 0.5, K::TOP))?;
+            reveal.SetSize(v2(SEED.0, SEED.1))?;
+            reveal.SetCornerRadius(v2(SEED.1 * 0.5, SEED.1 * 0.5))?;
+        }
+        panel.SetClip(&c.CreateGeometricClipWithGeometry(&reveal)?)?;
+
+        let clipped = c.CreateContainerVisual()?;
+        clipped.SetSize(size)?;
+        let content = Group::new(
+            &c,
+            &clipped,
+            (K::RIGHT - K::OPEN_WIDTH * 0.5, K::TOP + 160.0),
+            true,
+        )?;
+        let page_origin = v3(K::RIGHT - K::OPEN_WIDTH, K::TOP);
+        let main = c.CreateContainerVisual()?;
+        main.SetOffset(page_origin)?;
+        content.visual.Children()?.InsertAtTop(&main)?;
+        let list = c.CreateContainerVisual()?;
+        list.SetOffset(v3(K::RIGHT - K::OPEN_WIDTH + 18.0, K::TOP))?;
+        list.SetOpacity(0.0)?;
+        content.visual.Children()?.InsertAtTop(&list)?;
+        // What is under the pointer is lit from behind, so text stays sharp.
+        let hover = c.CreateShapeVisual()?;
+        hover.SetOffset(page_origin)?;
+        hover.SetSize(v2(K::OPEN_WIDTH, K::OPEN_HEIGHT))?;
+        hover.SetOpacity(0.0)?;
+        let hover_shape = c.CreateRoundedRectangleGeometry()?;
+        let lit = c.CreateSpriteShapeWithGeometry(&hover_shape)?;
+        lit.SetFillBrush(&c.CreateColorBrushWithColor(color(t.text.with_alpha(0.07)))?)?;
+        hover.Shapes()?.Append(&lit)?;
+        content.visual.Children()?.InsertAtBottom(&hover)?;
+        let mut scene = Self {
+            hover,
+            hover_shape,
+            hovered: None,
+            hover_lit: false,
+            layers: Layers::new(gfx, &c, scale),
+            c,
+            theme: t,
+            scale,
+            root,
+            fade,
+            pop: panel.clone(),
+            reveal,
+            full: size,
+            origin,
+            shift: 0.0,
+            slide: 1.0,
+            pace: (false, 1.0),
+            growing: open,
+            shown: open,
+            state: Rc::new(RefCell::new(ControlView::default())),
+            page: Rc::new(Cell::new(Page::Main)),
+            main,
+            list,
+            tiles: Vec::new(),
+            pressed: None,
+            sliders: Vec::new(),
+            card_layers: [0, 0],
+            media_layer: 0,
+            list_layer: 0,
+        };
+
+        let body = scene.c.CreateShapeVisual()?;
+        body.SetSize(size)?;
+        let shape = scene
+            .c
+            .CreateSpriteShapeWithGeometry(&scene.geometry(0.0)?)?;
+        shape.SetFillBrush(&scene.c.CreateColorBrushWithColor(color(t.surface))?)?;
+        body.Shapes()?.Append(&shape)?;
+        // Soft shadow: stacked, slightly larger outlines, each very faint.
+        // Plain shapes only. A LayerVisual with a DropShadow misdrew over
+        // another composition-hosted window whenever something inside the
+        // drop-down animated (see-through body, then black patches; seen on
+        // screen).
+        let shade = scene.c.CreateShapeVisual()?;
+        shade.SetSize(size)?;
+        shade.SetOffset(Vector3 {
+            x: 0.0,
+            y: 5.0,
+            z: 0.0,
+        })?;
+        const RINGS: u8 = 8;
+        for ring in (1..=RINGS).rev() {
+            let outline = scene
+                .c
+                .CreateSpriteShapeWithGeometry(&scene.geometry(-2.0 * f32::from(ring))?)?;
+            outline.SetFillBrush(&scene.c.CreateColorBrushWithColor(Color {
+                A: (255.0 * t.shadow_opacity / f32::from(RINGS) * 0.9) as u8,
+                R: 0,
+                G: 0,
+                B: 0,
+            })?)?;
+            shade.Shapes()?.Append(&outline)?;
+        }
+        panel.Children()?.InsertAtTop(&shade)?;
+        panel.Children()?.InsertAtTop(&body)?;
+
+        let edge = scene.c.CreateShapeVisual()?;
+        edge.SetSize(size)?;
+        let stroke = scene
+            .c
+            .CreateSpriteShapeWithGeometry(&scene.geometry(0.5)?)?;
+        stroke.SetStrokeBrush(&scene.c.CreateColorBrushWithColor(color(t.edge))?)?;
+        stroke.SetStrokeThickness(1.0)?;
+        edge.Shapes()?.Append(&stroke)?;
+        panel.Children()?.InsertAtTop(&edge)?;
+
+        clipped.SetClip(
+            &scene
+                .c
+                .CreateGeometricClipWithGeometry(&scene.geometry(0.0)?)?,
+        )?;
+        panel.Children()?.InsertAtTop(&clipped)?;
+        scene.build_main()?;
+        let (state, page) = (scene.state.clone(), scene.page.clone());
+        let list = scene.list.clone();
+        scene.list_layer = scene.layers.add(
+            &list,
+            0.0,
+            0.0,
+            K::OPEN_WIDTH,
+            K::OPEN_HEIGHT,
+            move |p| match page.get() {
+                Page::Main => Ok(()),
+                shown => draw_list(p, shown, &state.borrow(), t),
+            },
+        )?;
+        Ok(scene)
+    }
+
+    pub fn root(&self) -> Result<Visual> {
+        self.root.cast()
+    }
+
+    /// The outline, shrunk by `inset` on every side. Its right edge is fixed;
+    /// width grows to the left.
+    /// The drop-down's outline at full size, `inset` DIPs inside it.
+    fn geometry(&self, inset: f32) -> Result<CompositionRoundedRectangleGeometry> {
+        let g = self.c.CreateRoundedRectangleGeometry()?;
+        let (d, r) = (inset * 2.0, K::RADIUS - inset);
+        g.SetSize(v2(K::OPEN_WIDTH - d, K::OPEN_HEIGHT - d))?;
+        g.SetCornerRadius(v2(r, r))?;
+        g.SetOffset(v2(K::RIGHT - K::OPEN_WIDTH + inset, K::TOP + inset))?;
+        Ok(g)
+    }
+
+    fn build_main(&mut self) -> Result<()> {
+        let t = self.theme;
+        let a = self.main.clone();
+
+        // --- tiles and round buttons
+        for (i, (x, y, w)) in SLOTS.into_iter().enumerate() {
+            let holder = self.c.CreateContainerVisual()?;
+            holder.SetSize(v2(w, TILE_H))?;
+            holder.SetOffset(v3(x, y))?;
+            holder.SetCenterPoint(v3(w * 0.5, TILE_H * 0.5))?;
+            a.Children()?.InsertAtTop(&holder)?;
+            let state = self.state.clone();
+            let layer = self.layers.add(&holder, 0.0, 0.0, w, TILE_H, move |p| {
+                let s = state.borrow();
+                let on_off = |on: bool| if on { Toggle::On } else { Toggle::Off };
+                match i {
+                    WIFI => tile(p, glyph::WIFI, "Wi-Fi", &s.wifi_line, s.wifi, t),
+                    BLUETOOTH => tile(
+                        p,
+                        glyph::BLUETOOTH,
+                        "Bluetooth",
+                        &s.bluetooth_line,
+                        s.bluetooth,
+                        t,
+                    ),
+                    MIC => {
+                        let (state, line) = match s.mic {
+                            Some(false) => (Toggle::On, "On"),
+                            Some(true) => (Toggle::Off, "Muted"),
+                            None => (Toggle::Unavailable, "Not found"),
+                        };
+                        tile(p, glyph::MIC, "Microphone", line, state, t)
+                    }
+                    AWAKE => {
+                        let line = if s.awake { "On" } else { "Off" };
+                        tile(p, glyph::AWAKE, "Keep Awake", line, on_off(s.awake), t)
+                    }
+                    LOCK => tile(p, glyph::LOCK, "Lock", "", Toggle::Off, t),
+                    _ => {
+                        plate(p, TILE_H, TILE_H, TILE_H * 0.5, t);
+                        let icon = if i == SNIP {
+                            glyph::SNIP
+                        } else {
+                            glyph::SETTINGS
+                        };
+                        p.icon(icon, TILE_H * 0.5, TILE_H * 0.5, 20.0, t.text)
+                    }
+                }
+            })?;
+            self.tiles.push((holder, layer));
+        }
+
+        // --- media tile
+        let state = self.state.clone();
+        self.media_layer = self.layers.add(&a, RIGHT_X, PAD, COL, MEDIA_H, move |p| {
+            let s = state.borrow();
+            plate(p, COL, MEDIA_H, 26.0, t);
+            p.fill_round_rect(14.0, 14.0, 40.0, 40.0, 10.0, t.accent.with_alpha(0.18));
+            p.icon(glyph::MUSIC, 34.0, 34.0, 18.0, t.accent)?;
+            let wide = COL - 28.0;
+            let (playing, can) = match &s.media {
+                Some(m) => {
+                    p.text(m.short(), 14.0, 61.0, NAME, wide, t.text)?;
+                    p.text(&m.artist, 14.0, 79.0, SMALL, wide, t.text_dim)?;
+                    (m.playing, [m.can_previous, m.can_toggle, m.can_next])
+                }
+                None => {
+                    p.text("Not playing", 14.0, 61.0, NAME, wide, t.text_dim)?;
+                    (false, [false; 3])
+                }
+            };
+            let icons = [
+                glyph::PREVIOUS,
+                if playing { glyph::PAUSE } else { glyph::PLAY },
+                glyph::NEXT,
+            ];
+            for (i, (icon, on)) in icons.into_iter().zip(can).enumerate() {
+                let x = COL * 0.5 + (i as f32 - 1.0) * MEDIA_BUTTON_DX;
+                let ink = if on { t.text } else { t.text.with_alpha(0.28) };
+                let size = if i == 1 { 20.0 } else { 15.0 };
+                p.icon(icon, x, MEDIA_BUTTON_Y, size, ink)?;
+            }
+            Ok(())
+        })?;
+
+        // --- Display and Sound cards
+        for (i, y) in CARD_Y.into_iter().enumerate() {
+            let state = self.state.clone();
+            self.card_layers[i] = self.layers.add(&a, PAD, y, CARD_W, CARD_H, move |p| {
+                let s = state.borrow();
+                plate(p, CARD_W, CARD_H, 22.0, t);
+                let (label, live) = if i == 0 {
+                    ("Display", s.brightness.is_some())
+                } else {
+                    ("Sound", s.volume.is_some())
+                };
+                p.text(label, 18.0, 10.0, NAME, 120.0, t.text)?;
+                let ink = if live {
+                    t.text
+                } else {
+                    t.text_dim.with_alpha(0.5)
+                };
+                let cy = TRACK_DY + TRACK_H * 0.5;
+                let right_text = |text: &str, ink| -> Result<()> {
+                    let (w, _) = p.measure(text, SMALL)?;
+                    let w = w.min(200.0);
+                    p.text(text, CARD_W - 18.0 - w, 12.0, SMALL, 200.0, ink)
+                };
+                if i == 0 {
+                    p.icon(glyph::BRIGHTNESS, 24.0, cy, 12.0, ink)?;
+                    p.icon(glyph::BRIGHTNESS, CARD_W - 24.0, cy, 17.0, ink)?;
+                    if !live {
+                        right_text("Not adjustable on this display", t.text_dim)?;
+                    } else if !s.note.is_empty() {
+                        right_text(&s.note, t.accent)?;
+                    }
+                } else {
+                    let muted = !matches!(s.volume, Some((_, false)));
+                    let icon = if muted { glyph::MUTE } else { glyph::VOLUME };
+                    p.icon(icon, 24.0, cy, 16.0, ink)?;
+                    p.icon(glyph::VOLUME, CARD_W - 24.0, cy, 18.0, ink.with_alpha(0.55))?;
+                    if matches!(s.volume, Some((_, true))) {
+                        right_text("Muted", t.text_dim)?;
+                    }
+                }
+                Ok(())
+            })?;
+            let track = self.c.CreateContainerVisual()?;
+            track.SetSize(v2(TRACK_W, TRACK_H))?;
+            track.SetOffset(v3(TRACK_X, y + TRACK_DY))?;
+            let clip = self.c.CreateRoundedRectangleGeometry()?;
+            clip.SetSize(v2(TRACK_W, TRACK_H))?;
+            clip.SetCornerRadius(v2(TRACK_H * 0.5, TRACK_H * 0.5))?;
+            track.SetClip(&self.c.CreateGeometricClipWithGeometry(&clip)?)?;
+            a.Children()?.InsertAtTop(&track)?;
+            let back = self.c.CreateSpriteVisual()?;
+            back.SetSize(v2(TRACK_W, TRACK_H))?;
+            back.SetBrush(
+                &self
+                    .c
+                    .CreateColorBrushWithColor(color(t.text.with_alpha(0.18)))?,
+            )?;
+            track.Children()?.InsertAtTop(&back)?;
+            let fill = self.c.CreateSpriteVisual()?;
+            fill.SetSize(v2(TRACK_W, TRACK_H))?;
+            fill.SetBrush(&self.c.CreateColorBrushWithColor(color(t.text))?)?;
+            fill.SetScale(Vector3 {
+                x: 0.0,
+                y: 1.0,
+                z: 1.0,
+            })?;
+            track.Children()?.InsertAtTop(&fill)?;
+            self.sliders.push(SliderVisuals { fill, value: 0.0 });
+        }
+        Ok(())
+    }
+
+    /// Show new state. A slider named in `held` is being dragged and keeps
+    /// the value the pointer gave it.
+    pub fn set_state(
+        &mut self,
+        view: &ControlView,
+        held: Option<Slider>,
+        tuning: &Tuning,
+    ) -> Result<()> {
+        let before = self.state.replace(view.clone());
+        // A change of state cross-fades; nothing snaps.
+        let fade = if tuning.reduced_motion { 0.06 } else { 0.18 } * tuning.time_scale.max(0.01);
+        if before.wifi != view.wifi || before.wifi_line != view.wifi_line {
+            self.layers.redraw_fade(self.tiles[WIFI].1, fade)?;
+        }
+        if before.bluetooth != view.bluetooth || before.bluetooth_line != view.bluetooth_line {
+            self.layers.redraw_fade(self.tiles[BLUETOOTH].1, fade)?;
+        }
+        if before.mic != view.mic {
+            self.layers.redraw_fade(self.tiles[MIC].1, fade)?;
+        }
+        if before.awake != view.awake {
+            self.layers.redraw_fade(self.tiles[AWAKE].1, fade)?;
+        }
+        if before.media != view.media {
+            self.layers.redraw_fade(self.media_layer, fade)?;
+        }
+        if before.brightness.is_some() != view.brightness.is_some() || before.note != view.note {
+            self.layers.redraw_fade(self.card_layers[0], fade)?;
+        }
+        if before.volume.map(|v| v.1) != view.volume.map(|v| v.1) {
+            self.layers.redraw_fade(self.card_layers[1], fade)?;
+        }
+        if self.page.get() != Page::Main {
+            // A level that is moving (a drag, or the volume keys) is drawn
+            // at once; anything else that changed fades over.
+            let names = |v: &ControlView| {
+                (
+                    v.sound.output.clone(),
+                    v.sound.input.clone(),
+                    v.sound.mic.map(|m| m.1),
+                    v.sound.outputs.clone(),
+                    v.sound.inputs.clone(),
+                    v.sound
+                        .apps
+                        .iter()
+                        .map(|a| (a.0.clone(), a.2))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let state = before.wifi != view.wifi
+                || before.bluetooth != view.bluetooth
+                || before.networks != view.networks
+                || before.devices != view.devices
+                || before.notices != view.notices
+                || before.apps != view.apps
+                || before.apps_armed != view.apps_armed
+                || before.apps_menu_hot != view.apps_menu_hot
+                || before.calendar != view.calendar
+                || before.notice_scroll != view.notice_scroll
+                || before.volume.map(|v| v.1) != view.volume.map(|v| v.1)
+                || names(&before) != names(view)
+                || before.mic != view.mic
+                || before.battery != view.battery
+                || before.note != view.note;
+            let level = before.volume != view.volume || before.sound != view.sound;
+            if state {
+                self.layers.redraw_fade(self.list_layer, fade)?;
+            } else if level {
+                self.layers.redraw_one(self.list_layer)?;
+            }
+        }
+        if held != Some(Slider::Brightness) {
+            let level = view.brightness.unwrap_or(0.0);
+            self.set_slider(Slider::Brightness, level, true, tuning)?;
+        }
+        if held != Some(Slider::Volume) {
+            let level = match view.volume {
+                Some((level, false)) => level,
+                _ => 0.0,
+            };
+            self.set_slider(Slider::Volume, level, true, tuning)?;
+        }
+        Ok(())
+    }
+
+    /// Switch between the main page and a list.
+    pub fn set_page(&mut self, page: Page, tuning: &Tuning) -> Result<()> {
+        let before = self.page.replace(page);
+        if before == page {
+            return Ok(());
+        }
+        // One list page to another (the drop-down is gliding to another bar
+        // item): the new page comes in from the side it is travelling to.
+        if self.shown && !tuning.reduced_motion && page != Page::Main && before != Page::Main {
+            for property in ["Offset", "Opacity"] {
+                co(&self.list)?.StopAnimation(&crate::anim::h(property))?;
+            }
+            self.list
+                .SetOffset(v3(K::RIGHT - K::OPEN_WIDTH + 36.0 * self.slide, K::TOP))?;
+            self.list.SetOpacity(0.0)?;
+        }
+        if page != Page::Main {
+            self.layers.redraw_one(self.list_layer)?;
+        }
+        // While the drop-down is closed the page is simply set, so it opens
+        // already on the right one.
+        let time = if !self.shown {
+            0.001
+        } else if tuning.reduced_motion {
+            0.08
+        } else {
+            0.22
+        } * tuning.time_scale.max(0.001);
+        let (main, list) = if page == Page::Main {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        };
+        // The pages slide a little as they trade places: the list comes in
+        // from the right, the main page steps aside to the left.
+        if !tuning.reduced_motion {
+            let at = |dx: f32| v3(K::RIGHT - K::OPEN_WIDTH + dx, K::TOP);
+            tween_vec3(
+                &self.c,
+                &co(&self.main)?,
+                "Offset",
+                at(-18.0 * list),
+                time,
+                0.0,
+            )?;
+            tween_vec3(
+                &self.c,
+                &co(&self.list)?,
+                "Offset",
+                at(18.0 * main),
+                time,
+                0.0,
+            )?;
+        }
+        // The page that leaves goes quickly and first, so the two never sit
+        // on top of each other half faded.
+        // (Between two list pages nothing is leaving: no wait.)
+        let between_lists = page != Page::Main && before != Page::Main;
+        let (out, wait) = (time * 0.4, if between_lists { 0.0 } else { time * 0.3 });
+        let (main_time, main_wait, list_time, list_wait) = if page == Page::Main {
+            (time, wait, out, 0.0)
+        } else {
+            (out, 0.0, time, wait)
+        };
+        tween_scalar(
+            &self.c,
+            &co(&self.main)?,
+            "Opacity",
+            main,
+            main_time,
+            main_wait,
+        )?;
+        tween_scalar(
+            &self.c,
+            &co(&self.list)?,
+            "Opacity",
+            list,
+            list_time,
+            list_wait,
+        )
+    }
+
+    /// Move a slider's fill. Dragging sets it directly; outside changes glide.
+    pub fn set_slider(
+        &mut self,
+        slider: Slider,
+        value: f32,
+        glide: bool,
+        tuning: &Tuning,
+    ) -> Result<()> {
+        let s = &mut self.sliders[slider as usize];
+        let value = value.clamp(0.0, 1.0);
+        if (s.value - value).abs() < 0.001 {
+            return Ok(());
+        }
+        s.value = value;
+        let to = Vector3 {
+            x: value,
+            y: 1.0,
+            z: 1.0,
+        };
+        if glide && !tuning.reduced_motion {
+            tween_vec3(
+                &self.c,
+                &co(&s.fill)?,
+                "Scale",
+                to,
+                0.15 * tuning.time_scale,
+                0.0,
+            )
+        } else {
+            co(&s.fill)?.StopAnimation(&h("Scale"))?;
+            s.fill.SetScale(to)
+        }
+    }
+
+    /// Light up what the pointer is over (`None`: nothing).
+    pub fn hover(&mut self, hit: Option<ControlHit>, tuning: &Tuning) -> Result<()> {
+        if self.hovered == hit {
+            return Ok(());
+        }
+        self.hovered = hit;
+        let rows = {
+            let s = self.state.borrow();
+            match self.page.get() {
+                Page::Main => 0,
+                Page::Wifi => match &s.networks {
+                    NetworkList::Rows(rows) if s.wifi == Toggle::On => rows.len().min(MAX_ROWS),
+                    _ => 0,
+                },
+                Page::Bluetooth if s.bluetooth == Toggle::On => s.devices.len().min(MAX_ROWS),
+                Page::Bluetooth => 0,
+                Page::Notifications => match &s.notices {
+                    NoticeList::Rows(rows, _) => rows.len().min(MAX_NOTICES),
+                    _ => 0,
+                },
+                Page::Sound => s.sound.apps.len().min(MAX_APPS),
+                Page::Output => s.sound.outputs.len().min(MAX_ROWS),
+                Page::Input => s.sound.inputs.len().min(MAX_ROWS),
+                Page::Apps => s.apps.len().min(MAX_ROWS),
+                Page::Calendar | Page::Battery => 0,
+            }
+        };
+        let rect = hit.and_then(|h| hover_rect(self.page.get(), h, rows));
+        let time = if tuning.reduced_motion { 0.0 } else { 0.12 } * tuning.time_scale;
+        match rect {
+            Some((x, y, w, h, r)) => {
+                let g = co(&self.hover_shape)?;
+                if self.hover_lit && !tuning.reduced_motion {
+                    // Already lit: glide from the last item to this one.
+                    let glide = 0.16 * tuning.time_scale;
+                    tween_vec2(&self.c, &g, "Offset", v2(x, y), glide)?;
+                    tween_vec2(&self.c, &g, "Size", v2(w, h), glide)?;
+                    tween_vec2(&self.c, &g, "CornerRadius", v2(r, r), glide)?;
+                } else {
+                    for property in ["Offset", "Size", "CornerRadius"] {
+                        g.StopAnimation(&crate::anim::h(property))?;
+                    }
+                    self.hover_shape.SetOffset(v2(x, y))?;
+                    self.hover_shape.SetSize(v2(w, h))?;
+                    self.hover_shape.SetCornerRadius(v2(r, r))?;
+                }
+                self.hover_lit = true;
+                tween_scalar(&self.c, &co(&self.hover)?, "Opacity", 1.0, time, 0.0)
+            }
+            None => {
+                self.hover_lit = false;
+                tween_scalar(&self.c, &co(&self.hover)?, "Opacity", 0.0, time, 0.0)
+            }
+        }
+    }
+
+    /// Press feedback on a tile or round button (see [`ControlHit::tile`]).
+    pub fn press(&mut self, tile: Option<usize>, tuning: &Tuning) -> Result<()> {
+        if self.pressed == tile {
+            return Ok(());
+        }
+        for (i, (holder, _)) in self.tiles.iter().enumerate() {
+            let was = self.pressed == Some(i);
+            let now = tile == Some(i);
+            if was != now && !tuning.reduced_motion {
+                // Down is quick; the release eases back a little slower.
+                let (to, time) = if now {
+                    (0.95, tuning.press)
+                } else {
+                    (1.0, tuning.press * 2.2)
+                };
+                tween_vec3(
+                    &self.c,
+                    &co(holder)?,
+                    "Scale",
+                    uniform_scale(to),
+                    time * tuning.time_scale,
+                    0.0,
+                )?;
+            }
+        }
+        self.pressed = tile;
+        Ok(())
+    }
+
+    /// The whole drop-down arrives and leaves as one piece: a quick fade with
+    /// a slight scale towards the bar. (Growing the outline from nothing cut
+    /// through the content on the way in and left an empty box on the way
+    /// out.)
+    pub fn show(&mut self, open: bool, tuning: &Tuning) -> Result<()> {
+        if self.shown == open {
+            return Ok(());
+        }
+        self.shown = open;
+        self.pace = (tuning.reduced_motion, tuning.time_scale);
+        let ts = tuning.time_scale;
+        let o = co(&self.pop)?;
+        let g = co(&self.reveal)?;
+        if tuning.reduced_motion {
+            for property in ["Offset", "Size", "CornerRadius"] {
+                g.StopAnimation(&crate::anim::h(property))?;
+            }
+            self.reveal.SetOffset(v2(0.0, 0.0))?;
+            self.reveal.SetSize(self.full)?;
+            self.reveal.SetCornerRadius(v2(FULL_RADIUS, FULL_RADIUS))?;
+            let to = if open { 1.0 } else { 0.0 };
+            return tween_scalar(&self.c, &o, "Opacity", to, Tuning::REDUCED_FADE * ts, 0.0);
+        }
+        let seed = (
+            v2(self.origin - SEED.0 * 0.5, K::TOP),
+            v2(SEED.0, SEED.1),
+            v2(SEED.1 * 0.5, SEED.1 * 0.5),
+        );
+        if open {
+            // Start from the opening under the bar item, whatever was left.
+            for property in ["Offset", "Size", "CornerRadius"] {
+                g.StopAnimation(&crate::anim::h(property))?;
+            }
+            if !self.growing {
+                self.reveal.SetOffset(seed.0)?;
+                self.reveal.SetSize(seed.1)?;
+                self.reveal.SetCornerRadius(seed.2)?;
+            }
+            self.growing = true;
+            let time = 0.34 * ts;
+            tween_scalar(&self.c, &o, "Opacity", 1.0, 0.09 * ts, 0.0)?;
+            tween_vec2(&self.c, &g, "Offset", v2(0.0, 0.0), time)?;
+            tween_vec2(&self.c, &g, "Size", self.full, time)?;
+            tween_vec2(
+                &self.c,
+                &g,
+                "CornerRadius",
+                v2(FULL_RADIUS, FULL_RADIUS),
+                time,
+            )
+        } else {
+            // Back into the bar item, fading over the last part.
+            self.growing = false;
+            let time = 0.24 * ts;
+            tween_scalar(&self.c, &o, "Opacity", 0.0, 0.1 * ts, 0.12 * ts)?;
+            tween_vec2(&self.c, &g, "Offset", seed.0, time)?;
+            tween_vec2(&self.c, &g, "Size", seed.1, time)?;
+            tween_vec2(&self.c, &g, "CornerRadius", seed.2, time)
+        }
+    }
+
+    /// Where the drop-down sits inside its window, DIPs from the left. While
+    /// it is showing it glides there; closed, it is simply put there.
+    pub fn set_shift(&mut self, x: f32) -> Result<()> {
+        let (reduced_motion, time_scale) = self.pace;
+        if (x - self.shift).abs() < 0.01 {
+            return Ok(());
+        }
+        self.slide = if x > self.shift { 1.0 } else { -1.0 };
+        self.shift = x;
+        let o = co(&self.fade)?;
+        if self.shown && !reduced_motion {
+            tween_vec3_curve(
+                &self.c,
+                &o,
+                "Offset",
+                v3(x, 0.0),
+                0.34 * time_scale,
+                (0.25, 1.12, 0.35, 1.0),
+            )
+        } else {
+            o.StopAnimation(&crate::anim::h("Offset"))?;
+            self.fade.SetOffset(v3(x, 0.0))
+        }
+    }
+
+    /// The window x (DIPs) of the bar item the drop-down grows out of.
+    pub fn set_pop_origin(&mut self, x: f32) {
+        self.origin = x.clamp(SEED.0 * 0.5, self.full.x - SEED.0 * 0.5);
+    }
+
+    /// Reduced motion: fade out and back while the shape steps.
+    pub fn blink(&self, fade: f32) -> Result<()> {
+        blink(&self.c, &self.fade, fade)
+    }
+
+    pub fn set_scale(&mut self, scale: f32) -> Result<()> {
+        if (scale - self.scale).abs() < 1e-3 {
+            return Ok(());
+        }
+        self.scale = scale;
+        self.root.SetScale(uniform_scale(scale))?;
+        self.layers.set_scale(scale)
+    }
+
+    /// Draw every surface again (after graphics device loss).
+    pub fn redraw(&self) -> Result<()> {
+        self.layers.redraw()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(page: Page, x: f32, y: f32) -> Option<ControlHit> {
+        hit(page, K::RIGHT - K::OPEN_WIDTH + x, K::TOP + y)
+    }
+
+    #[test]
+    fn tile_icon_switches_and_name_opens_the_list() {
+        let (y0, y1) = (ROW_Y[0] + 30.0, ROW_Y[1] + 30.0);
+        assert_eq!(at(Page::Main, 40.0, y0), Some(ControlHit::WifiToggle));
+        assert_eq!(at(Page::Main, 120.0, y0), Some(ControlHit::WifiList));
+        assert_eq!(at(Page::Main, 40.0, y1), Some(ControlHit::BluetoothToggle));
+        assert_eq!(at(Page::Main, 120.0, y1), Some(ControlHit::BluetoothList));
+        assert_eq!(at(Page::Main, 4.0, 4.0), None);
+    }
+
+    #[test]
+    fn other_tiles_and_round_buttons() {
+        let (y2, y3) = (ROW_Y[2] + 30.0, ROW_Y[3] + 30.0);
+        assert_eq!(at(Page::Main, 40.0, y2), Some(ControlHit::Mic));
+        assert_eq!(at(Page::Main, 120.0, y2), Some(ControlHit::Mic));
+        assert_eq!(at(Page::Main, 40.0, y3), Some(ControlHit::Awake));
+        assert_eq!(at(Page::Main, RIGHT_X + 40.0, y3), Some(ControlHit::Lock));
+        assert_eq!(
+            at(Page::Main, ROUND_X[0] + 30.0, y2),
+            Some(ControlHit::Snip)
+        );
+        assert_eq!(
+            at(Page::Main, ROUND_X[1] + 30.0, y2),
+            Some(ControlHit::Settings)
+        );
+        // Between the two round buttons there is nothing.
+        assert_eq!(at(Page::Main, ROUND_X[0] + TILE_H + 8.0, y2), None);
+        for hit in [ControlHit::Mic, ControlHit::Snip, ControlHit::WifiList] {
+            assert!(hit.tile().is_some());
+        }
+        assert_eq!(ControlHit::Mute.tile(), None);
+    }
+
+    #[test]
+    fn media_buttons_and_sliders() {
+        let mid = RIGHT_X + COL * 0.5;
+        let y = PAD + MEDIA_BUTTON_Y;
+        assert_eq!(at(Page::Main, mid, y), Some(ControlHit::Media(1)));
+        assert_eq!(
+            at(Page::Main, mid - MEDIA_BUTTON_DX, y),
+            Some(ControlHit::Media(0))
+        );
+        assert_eq!(
+            at(Page::Main, mid + MEDIA_BUTTON_DX, y),
+            Some(ControlHit::Media(2))
+        );
+        match at(Page::Main, TRACK_X + TRACK_W * 0.5, CARD_Y[0] + 40.0) {
+            Some(ControlHit::Track(Slider::Brightness, v)) => assert!((v - 0.5).abs() < 0.01),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            at(Page::Main, TRACK_X + 1.0, CARD_Y[1] + 40.0),
+            Some(ControlHit::Track(Slider::Volume, _))
+        ));
+        assert_eq!(
+            at(Page::Main, PAD + 20.0, CARD_Y[1] + 40.0),
+            Some(ControlHit::Mute)
+        );
+        assert_eq!(at(Page::Main, PAD + 20.0, CARD_Y[0] + 40.0), None);
+    }
+
+    #[test]
+    fn list_page_areas() {
+        assert_eq!(at(Page::Wifi, 30.0, 26.0), Some(ControlHit::Back));
+        assert_eq!(
+            at(Page::Wifi, SWITCH_X + 20.0, 26.0),
+            Some(ControlHit::Switch)
+        );
+        assert_eq!(
+            at(Page::Wifi, 100.0, HEADER_H + 5.0),
+            Some(ControlHit::Row(0))
+        );
+        assert_eq!(
+            at(Page::Bluetooth, 100.0, HEADER_H + ROW_H * 5.5),
+            Some(ControlHit::Row(5))
+        );
+        assert_eq!(
+            at(Page::Wifi, 100.0, FOOTER_Y + 10.0),
+            Some(ControlHit::Footer)
+        );
+        // Main-page controls are not there on a list page.
+        assert_ne!(at(Page::Wifi, 40.0, 40.0), Some(ControlHit::WifiToggle));
+    }
+
+    #[test]
+    fn notification_rows_and_their_close_marks() {
+        let y = HEADER_H + NOTICE_H * 1.0 + 45.0;
+        assert_eq!(at(Page::Notifications, 100.0, y), Some(ControlHit::Row(1)));
+        assert_eq!(
+            at(Page::Notifications, K::OPEN_WIDTH - PAD - 20.0, y),
+            Some(ControlHit::Dismiss(1))
+        );
+        // The age sits above the close mark; that is still the row.
+        assert_eq!(
+            at(Page::Notifications, K::OPEN_WIDTH - PAD - 20.0, y - 30.0),
+            Some(ControlHit::Row(1))
+        );
+        // The pill is inside the panel with room to spare.
+        assert!(CLEAR.0 + CLEAR.2 <= K::OPEN_WIDTH - 20.0);
+        assert_eq!(
+            at(Page::Notifications, K::OPEN_WIDTH - 40.0, 26.0),
+            Some(ControlHit::Switch),
+            "Clear all"
+        );
+    }
+
+    #[test]
+    fn sound_and_battery_page_areas() {
+        let left = K::RIGHT - K::OPEN_WIDTH;
+        match hit(
+            Page::Sound,
+            left + TRACK_X + TRACK_W * 0.5,
+            K::TOP + SOUND_TRACK_Y,
+        ) {
+            Some(ControlHit::Track(Slider::Volume, v)) => assert!((v - 0.5).abs() < 0.01),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            at(Page::Sound, KNOB_ICON.0 + 10.0, SOUND_TRACK_Y),
+            Some(ControlHit::Mute)
+        );
+        assert_eq!(
+            at(Page::Sound, KNOB_ICON.0 + 10.0, MIC_TRACK_Y),
+            Some(ControlHit::Mic)
+        );
+        match hit(
+            Page::Sound,
+            left + APP_TRACK_X + APP_TRACK_W * 0.25,
+            K::TOP + APP_Y0 + APP_H * 2.5,
+        ) {
+            Some(ControlHit::Level(Knob::App(2), v)) => assert!((v - 0.25).abs() < 0.01),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            at(Page::Sound, PAD + 20.0, APP_Y0 + APP_H * 0.5),
+            Some(ControlHit::AppMute(0))
+        );
+        assert_eq!(at(Page::Battery, KNOB_ICON.0 + 10.0, SOUND_TRACK_Y), None);
+        assert_eq!(at(Page::Battery, 20.0, 20.0), Some(ControlHit::Back));
+        assert_eq!(
+            at(Page::Sound, 100.0, FOOTER_Y + 10.0),
+            Some(ControlHit::Footer)
+        );
+    }
+
+    #[test]
+    fn calendar_page_areas() {
+        let y = CAL_MONTH_Y + 10.0;
+        assert_eq!(
+            at(Page::Calendar, CAL_NAV_X[0] + 10.0, y),
+            Some(ControlHit::Month(-1))
+        );
+        assert_eq!(
+            at(Page::Calendar, CAL_NAV_X[1] + 10.0, y),
+            Some(ControlHit::Month(1))
+        );
+        assert_eq!(at(Page::Calendar, 100.0, 40.0), Some(ControlHit::Today));
+        assert_eq!(at(Page::Calendar, 100.0, CAL_GRID_Y + 20.0), None);
+        assert_eq!(
+            at(Page::Calendar, 100.0, FOOTER_Y + 10.0),
+            Some(ControlHit::Footer)
+        );
+    }
+
+    #[test]
+    fn slider_value_clamps_outside_the_track() {
+        assert_eq!(slider_value(0.0), 0.0);
+        assert_eq!(slider_value(10_000.0), 1.0);
+    }
+
+    #[test]
+    fn ages_are_short() {
+        use crate::content::age;
+        assert_eq!(age(-5), "now");
+        assert_eq!(age(59), "now");
+        assert_eq!(age(60), "1m");
+        assert_eq!(age(7200), "2h");
+        assert_eq!(age(3 * 86_400 + 5), "3d");
+    }
+}

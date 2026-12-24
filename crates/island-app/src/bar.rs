@@ -1,0 +1,3082 @@
+//! The top bar: one docked, never-activating window per monitor, plus two
+//! drop-down windows per monitor (media panel, control center), all driven
+//! by one set of springs and fed by the integrations in `island-system`.
+//!
+//! Windows never move or resize during an animation: the bar is docked once
+//! (as an appbar, which reserves its strip of screen), and the panel window
+//! is placed before it opens. Everything that moves, moves inside them.
+//!
+//! A hidden control window owns timers, commands and system notifications,
+//! so bars can come and go with monitors.
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use island_core::layout::{bar as BAR, control as CONTROL, panel as PANEL};
+use island_core::{
+    control_origin, hit_test_bar, hit_test_bar_right, hit_test_control, hit_test_panel,
+    opens_calendar, opens_notifications, panel_origin, target_view, ExpandTrigger, Hit,
+    Interaction, InteractionEvent, InteractionOutput, Mode, MorphMirror, Panel, Tuning, View,
+};
+use island_render::content::age;
+use island_render::control::{
+    app_menu_hit, hit as control_hit, knob_value, slider_value, MAX_NOTICES, MAX_ROWS,
+};
+use island_render::gfx::DeviceKind;
+use island_render::theme::Theme;
+use island_render::{
+    AppRow, BarScene, CalendarView, Composition, ControlHit, ControlScene, ControlView, DeviceRow,
+    Gfx, IconImage, Knob, MediaView, Motion, NetworkList, NetworkRow, NoticeList, NoticeRow, Page,
+    PanelScene, Slider, SoundView, StatusItem, Toggle,
+};
+use island_system::{
+    BackgroundApp, Battery, Device, Event, Icon, MediaAction, MediaState, Mixer, Network, Networks,
+    Notices, RadioKind, RadioState, System, VolumeState,
+};
+use windows::core::{Error, Result};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_LBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::Input::{
+    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
+};
+use windows::Win32::UI::Shell::{ShellExecuteW, ABN_FULLSCREENAPP, ABN_POSCHANGED};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+
+use crate::appbar;
+use crate::frames::FrameMonitor;
+use crate::lab::Lab;
+use crate::util::{
+    clock_text, contains, cursor_pos, first_day_of_week, format_date, local_today, monitors,
+    ms_to_next_minute, pcwstr, time_text, wide, Clock, MonitorInfo, Rng,
+};
+
+/// The hidden control window. Tests and scripts find the app by this class
+/// and title and post [`WM_ISLAND_CMD`] to it.
+pub const CONTROL_CLASS: &str = "CrestIslandControl";
+pub const BAR_CLASS: &str = "CrestIslandBar";
+pub const PANEL_CLASS: &str = "CrestIslandPanel";
+/// How far left of the monitor's right edge a drop-down can sit, DIPs: the
+/// control window is this much wider than the drop-down.
+const CONTROL_TRAVEL: f32 = 280.0;
+pub const CONTROLS_CLASS: &str = "CrestIslandControls";
+pub const TITLE: &str = "Crest Island";
+pub const TEST_TITLE: &str = "Crest Island (test)";
+
+/// Commands from the motion lab and the self-test driver (wParam = command,
+/// lParam = value).
+pub const WM_ISLAND_CMD: u32 = WM_APP + 1;
+const WM_ISLAND_REDRAW: u32 = WM_APP + 2;
+/// Appbar notifications for a bar window (wParam = `ABN_*`).
+const WM_APPBAR: u32 = WM_APP + 3;
+/// A background integration has queued an event.
+const WM_ISLAND_SYSTEM: u32 = WM_APP + 4;
+
+pub const CMD_GOTO: usize = 1;
+pub const CMD_SLOW: usize = 2;
+pub const CMD_REDUCED: usize = 3;
+pub const CMD_TRIGGER: usize = 4;
+pub const CMD_QUIT: usize = 5;
+
+const TIMER_DEADLINE: usize = 1;
+const TIMER_ANIM: usize = 2;
+const TIMER_STRESS: usize = 3;
+const TIMER_REPLAY: usize = 4;
+const TIMER_CLOCK: usize = 5;
+/// Re-reads the pointer shortly after the last raw movement. Measured on
+/// build 26300: WM_INPUT can arrive before GetCursorPos reflects the move, so
+/// the final event of a fast flick would otherwise be judged at the old
+/// position and an open panel would stay open (selftest `clickthrough`).
+const TIMER_POINTER: usize = 6;
+const POINTER_SETTLE_MS: u32 = 12;
+/// Advances the media position once a second, only while its panel is open.
+const TIMER_MEDIA: usize = 7;
+
+/// "TaskbarCreated": broadcast by Explorer when it (re)starts, at which point
+/// it has forgotten every appbar.
+/// <https://learn.microsoft.com/windows/win32/shell/taskbar#taskbar-creation-notification>
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+pub struct Options {
+    pub base: Mode,
+    pub trigger: ExpandTrigger,
+    /// Ignore the pointer for state changes (click-through test).
+    pub inert: bool,
+    pub click_log: Option<PathBuf>,
+    pub test_instance: bool,
+    pub lab: bool,
+    pub stress_seconds: Option<f64>,
+    pub report: Option<PathBuf>,
+    /// Keep the state that tests and the lab ask for: real events still
+    /// update what is displayed, but do not add or remove chips.
+    pub fixed: bool,
+}
+
+/// A drop-down window. It lets every click through except while the pointer
+/// is over its shape (see `App::hit_now`).
+struct Popup {
+    hwnd: HWND,
+    rect: RECT,
+    visible: bool,
+    transparent: bool,
+    /// Where its drop-down sits inside the window, DIPs from the left.
+    shift: f32,
+    _target: DesktopWindowTarget,
+}
+
+impl Popup {
+    fn create(
+        app: &AppParts<'_>,
+        class: &str,
+        root: &windows::UI::Composition::Visual,
+        size: (f32, f32),
+    ) -> Result<Self> {
+        let (class, title) = (wide(class), wide(TITLE));
+        // SAFETY: class is registered; every pointer outlives the call.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                pcwstr(&class),
+                pcwstr(&title),
+                WS_POPUP,
+                0,
+                0,
+                size.0 as i32,
+                size.1 as i32,
+                None,
+                None,
+                Some(app.hinstance),
+                None,
+            )?
+        };
+        // "The layered window will not become visible until the
+        // SetLayeredWindowAttributes or UpdateLayeredWindow function has been
+        // called." (It showed without, but this is what the page asks for.)
+        // <https://learn.microsoft.com/windows/win32/winmsg/window-features#layered-windows>
+        // SAFETY: our own window, just created.
+        unsafe {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        }
+        Ok(Self {
+            hwnd,
+            rect: RECT::default(),
+            visible: false,
+            shift: 0.0,
+            transparent: true,
+            _target: app.comp.attach(hwnd, root)?,
+        })
+    }
+
+    fn place(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.rect = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        // SAFETY: our own window.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        self.visible = true;
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            self.visible = false;
+            self.set_transparent(true);
+            // SAFETY: our own window.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn set_transparent(&mut self, on: bool) {
+        if self.transparent == on {
+            return;
+        }
+        self.transparent = on;
+        // SAFETY: our own window.
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as isize;
+            SetWindowLongPtrW(
+                self.hwnd,
+                GWL_EXSTYLE,
+                if on { ex | bit } else { ex & !bit },
+            );
+        }
+    }
+}
+
+/// One monitor's bar and drop-downs.
+struct MonitorBar {
+    info: MonitorInfo,
+    scale: f32,
+    bar: HWND,
+    /// Where the bar is docked, physical pixels.
+    bar_rect: RECT,
+    scene: BarScene,
+    _bar_target: DesktopWindowTarget,
+    panel: Popup,
+    panel_scene: PanelScene,
+    control: Popup,
+    control_scene: ControlScene,
+    /// Bar x (DIPs) the control window is centred under; `None` puts it at
+    /// the right edge, under the control center button.
+    control_anchor: Option<f32>,
+    registered: bool,
+    /// A fullscreen app is showing on this monitor.
+    fullscreen: bool,
+}
+
+/// The last state each integration reported.
+struct SysState {
+    volume: Option<VolumeState>,
+    /// A first volume report has arrived (later ones are changes).
+    volume_seen: bool,
+    battery: Option<Battery>,
+    radios: [RadioState; 2],
+    brightness: Option<u8>,
+    media: Option<MediaState>,
+    wifi_name: Option<String>,
+    /// `None` until the list has been asked for and answered.
+    networks: Option<Networks>,
+    devices: Vec<Device>,
+    /// `Some(muted)` with a microphone.
+    mic: Option<bool>,
+    /// Devices, microphone level and app volumes; read when the Sound page
+    /// opens. Names are held in memory only.
+    mixer: Mixer,
+    /// Programs running without a window, as last listed.
+    apps: Vec<BackgroundApp>,
+    /// The row a right click armed for "End task".
+    apps_armed: Option<usize>,
+    /// Rows of that list scrolled off the top by the wheel.
+    apps_scroll: usize,
+    /// The item of the open row menu under the pointer.
+    apps_menu_hot: Option<usize>,
+    /// This app is holding the PC and display awake.
+    awake: bool,
+    /// `None` until first read. Held in memory only, never written anywhere.
+    notices: Option<Notices>,
+    /// Why the last change was refused, shown in the control center.
+    note: String,
+}
+
+pub struct App {
+    /// The control window.
+    pub hwnd: HWND,
+    hinstance: HINSTANCE,
+    comp: Composition,
+    gfx: Rc<Gfx>,
+    motion: Rc<Motion>,
+    monitors: Vec<MonitorBar>,
+    mirror: MorphMirror,
+    interaction: Interaction,
+    pub tuning: Tuning,
+    clock: Clock,
+    inert: bool,
+    /// Window with a pending `WM_MOUSELEAVE` request.
+    tracking: Option<isize>,
+    /// Monitor whose bar was used last; its panel is the one that opens.
+    active: usize,
+    last_hit: Hit,
+    raw_input: bool,
+    hot_button: Option<usize>,
+    pressed_button: Option<usize>,
+    system: Option<System>,
+    sys: SysState,
+    fixed: bool,
+    /// A `--test-instance`: the only kind that accepts test presses.
+    test_instance: bool,
+    /// Notifications scrolled off above the first row shown.
+    notice_scroll: usize,
+    /// The month the calendar shows, as (year, month).
+    cal_month: (i32, u32),
+    /// What the pointer is over in the control center.
+    hot_control: Option<ControlHit>,
+    /// A press on the bar's right end, and the page it asks for.
+    bar_press: Option<Page>,
+    /// Pointer is over / pressing the control center button on a bar.
+    button_hot: bool,
+    button_pressed: bool,
+    /// A slider being dragged, and the monitor it is on.
+    dragging: Option<(Slider, usize)>,
+    /// A Sound page level being dragged, and on which monitor.
+    knob: Option<(Knob, usize)>,
+    /// The control pressed in the control center; it acts if the release
+    /// lands on it too.
+    pressed_control: Option<ControlHit>,
+    /// Which page of the control center is showing.
+    page: Page,
+    media_timer: bool,
+    click_log: Option<File>,
+    anim_until: f64,
+    anim_timer: bool,
+    pub shown_mode: Mode,
+    pub prev_mode: Mode,
+    replay_to: Option<Mode>,
+    pub transitions: u64,
+    pub frames: FrameMonitor,
+    pub lab: Option<Lab>,
+    stress: Option<Stress>,
+    pub trigger: ExpandTrigger,
+    quitting: bool,
+}
+
+struct Stress {
+    rng: Rng,
+    until: Option<f64>,
+    report: Option<PathBuf>,
+    start_memory: (usize, usize),
+}
+
+thread_local! {
+    static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with the app, unless it is already borrowed further up the stack
+/// (a Win32 call made by the app re-entering a window procedure).
+pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => slot.as_deref_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+fn diag(context: &str, r: Result<()>) {
+    if let Err(e) = r {
+        eprintln!("crest-island: {context}: {e}");
+    }
+}
+
+fn mode_from_index(i: isize) -> Mode {
+    Mode::ALL[i.clamp(0, Mode::ALL.len() as isize - 1) as usize]
+}
+
+pub fn mode_index(m: Mode) -> isize {
+    Mode::ALL.iter().position(|x| *x == m).unwrap_or(0) as isize
+}
+
+/// (working set, private bytes) of this process.
+pub fn memory_usage() -> (usize, usize) {
+    use windows::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: the EX struct begins with PROCESS_MEMORY_COUNTERS and the size
+    // passed tells the API which layout it is filling.
+    unsafe {
+        let _ = K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            size,
+        );
+    }
+    (c.WorkingSetSize, c.PrivateUsage)
+}
+
+fn width(r: &RECT) -> i32 {
+    r.right - r.left
+}
+
+fn window_scale(hwnd: HWND) -> f32 {
+    // GetDpiForWindow, not GetDpiForMonitor: this thread is per-monitor aware.
+    // <https://learn.microsoft.com/windows/win32/api/shellscalingapi/nf-shellscalingapi-getdpiformonitor>
+    // SAFETY: plain query on our own window.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+fn bar_height_px(scale: f32) -> i32 {
+    (BAR::HEIGHT * scale).round() as i32
+}
+
+impl MonitorBar {
+    /// Create the bar and drop-down windows for one monitor, dock the bar
+    /// and show it.
+    fn create(app: &AppParts<'_>, info: MonitorInfo, view: View) -> Result<Self> {
+        let (bar_class, title) = (wide(BAR_CLASS), wide(TITLE));
+        // SAFETY: class is registered; every pointer outlives the call.
+        let bar = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                pcwstr(&bar_class),
+                pcwstr(&title),
+                WS_POPUP,
+                info.rect.left,
+                info.rect.top,
+                width(&info.rect),
+                BAR::HEIGHT as i32,
+                None,
+                None,
+                Some(app.hinstance),
+                None,
+            )?
+        };
+        let scale = window_scale(bar);
+        let scene = BarScene::new(
+            app.gfx,
+            app.motion,
+            width(&info.rect) as f32 / scale,
+            scale,
+            view,
+            &clock_text(),
+        )?;
+        let panel_scene =
+            PanelScene::new(app.gfx, app.motion, scale, view.panel == Panel::Activity)?;
+        let control_scene =
+            ControlScene::new(app.gfx, app.motion, scale, view.panel == Panel::Control)?;
+        let bar_target = app.comp.attach(bar, &scene.root()?)?;
+        let panel = Popup::create(
+            app,
+            PANEL_CLASS,
+            &panel_scene.root()?,
+            (PANEL::WINDOW_WIDTH, PANEL::WINDOW_HEIGHT),
+        )?;
+        let control = Popup::create(
+            app,
+            CONTROLS_CLASS,
+            &control_scene.root()?,
+            (CONTROL::WINDOW_WIDTH, CONTROL::WINDOW_HEIGHT),
+        )?;
+        let mut me = Self {
+            info,
+            scale,
+            bar,
+            bar_rect: RECT::default(),
+            scene,
+            _bar_target: bar_target,
+            panel,
+            panel_scene,
+            control,
+            control_scene,
+            control_anchor: None,
+            registered: false,
+            fullscreen: false,
+        };
+        me.dock(true);
+        // SAFETY: our own window.
+        unsafe {
+            let _ = ShowWindow(me.bar, SW_SHOWNOACTIVATE);
+        }
+        Ok(me)
+    }
+
+    /// Reserve the strip and move the bar into it. With `force` false the
+    /// reservation is only renewed if the system would now place the bar
+    /// somewhere else (so answering `ABN_POSCHANGED` cannot loop).
+    fn dock(&mut self, force: bool) {
+        let scale = window_scale(self.bar);
+        let height = bar_height_px(scale);
+        if !self.registered {
+            self.registered = appbar::register(self.bar, WM_APPBAR);
+            if !self.registered {
+                eprintln!(
+                    "crest-island: the system refused to register the bar; space is not reserved"
+                );
+            }
+        }
+        let scale_changed = (scale - self.scale).abs() > 1e-3;
+        if !force
+            && !scale_changed
+            && appbar::query_top(self.bar, &self.info.rect, height) == self.bar_rect
+        {
+            return;
+        }
+        let rc = if self.registered {
+            appbar::dock_top(self.bar, &self.info.rect, height)
+        } else {
+            RECT {
+                bottom: self.info.rect.top + height,
+                ..self.info.rect
+            }
+        };
+        self.bar_rect = rc;
+        self.scale = scale;
+        diag(
+            "bar scale",
+            self.scene.set_scale(scale, width(&rc) as f32 / scale),
+        );
+        diag("panel scale", self.panel_scene.set_scale(scale));
+        diag("control scale", self.control_scene.set_scale(scale));
+        let after = if self.fullscreen {
+            HWND_BOTTOM
+        } else {
+            HWND_TOPMOST
+        };
+        // SAFETY: our own window.
+        unsafe {
+            let _ = SetWindowPos(
+                self.bar,
+                Some(after),
+                rc.left,
+                rc.top,
+                width(&rc),
+                rc.bottom - rc.top,
+                SWP_NOACTIVATE,
+            );
+        }
+        for which in [Panel::Activity, Panel::Control] {
+            if self.popup(which).visible {
+                self.place(which);
+            }
+        }
+    }
+
+    fn popup(&mut self, which: Panel) -> &mut Popup {
+        if which == Panel::Control {
+            &mut self.control
+        } else {
+            &mut self.panel
+        }
+    }
+
+    /// Where on the bar the item that opens `page` is: (left, right) in DIPs.
+    fn page_zone(&self, page: Page) -> Option<(f32, f32)> {
+        let w = width(&self.bar_rect) as f32 / self.scale;
+        let item = match page {
+            Page::Main => return None,
+            Page::Notifications => {
+                // Even padding around the bell and its count (the bell's
+                // slot has spare room at its right).
+                let left = island_core::bell_left(w);
+                return Some((left - 1.0, left + BAR::BELL_WIDTH - 4.0));
+            }
+            Page::Calendar => {
+                let right = w - BAR::EDGE_PAD;
+                return Some((right - BAR::CLOCK_WIDTH - 6.0, right + 6.0));
+            }
+            Page::Wifi => StatusItem::Wifi,
+            Page::Bluetooth => StatusItem::Bluetooth,
+            Page::Sound | Page::Output | Page::Input => StatusItem::Volume,
+            Page::Battery => StatusItem::Battery,
+            Page::Apps => StatusItem::Apps,
+        };
+        self.scene.status_zone(w, item)
+    }
+
+    /// Show a drop-down window in its place under the bar, kept on this
+    /// monitor: the media panel under chip A, the control center at the right.
+    fn place(&mut self, which: Panel) {
+        let s = self.scale;
+        let monitor_width = width(&self.info.rect) as f32 / s;
+        let (ox, w, h) = match which {
+            Panel::Control => {
+                // The window stays put, wide enough for every bar item; the
+                // drop-down moves inside it (a window cannot glide, a visual
+                // can), centred under its item and kept on the monitor.
+                let right = control_origin(monitor_width).0;
+                let left = (right - CONTROL_TRAVEL)
+                    .max(8.0 - CONTROL::MARGIN)
+                    .min(right);
+                let at = match self.control_anchor {
+                    Some(cx) => {
+                        (cx - (CONTROL::RIGHT - CONTROL::OPEN_WIDTH * 0.5)).clamp(left, right)
+                    }
+                    None => right,
+                };
+                let item = self.control_anchor.unwrap_or(
+                    island_core::control_button_left(monitor_width) + BAR::CONTROL_WIDTH * 0.5,
+                );
+                // It grows out of the bar item above it.
+                self.control_scene.set_pop_origin(item - at);
+                self.control.shift = at - left;
+                diag("shift", self.control_scene.set_shift(at - left));
+                (
+                    left,
+                    CONTROL::WINDOW_WIDTH + (right - left),
+                    CONTROL::WINDOW_HEIGHT,
+                )
+            }
+            _ => (
+                panel_origin(monitor_width).0,
+                PANEL::WINDOW_WIDTH,
+                PANEL::WINDOW_HEIGHT,
+            ),
+        };
+        let x = self.info.rect.left + (ox * s).round() as i32;
+        let y = self.bar_rect.bottom;
+        self.popup(which)
+            .place(x, y, (w * s).ceil() as i32, (h * s).ceil() as i32);
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        // "If it is opening, the appbar must drop to the bottom of the
+        // z-order", and restore itself when the last one has closed.
+        // <https://learn.microsoft.com/windows/win32/shell/application-desktop-toolbars>
+        self.fullscreen = on;
+        if on {
+            self.panel.hide();
+            self.control.hide();
+        }
+        let after = if on { HWND_BOTTOM } else { HWND_TOPMOST };
+        // SAFETY: our own window.
+        unsafe {
+            let _ = SetWindowPos(
+                self.bar,
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn destroy(&mut self) {
+        // The bar's WM_DESTROY handler unregisters the appbar.
+        // SAFETY: our own windows.
+        unsafe {
+            let _ = DestroyWindow(self.panel.hwnd);
+            let _ = DestroyWindow(self.control.hwnd);
+            let _ = DestroyWindow(self.bar);
+        }
+    }
+}
+
+/// The shared pieces a new [`MonitorBar`] is built from.
+struct AppParts<'a> {
+    hinstance: HINSTANCE,
+    comp: &'a Composition,
+    gfx: &'a Rc<Gfx>,
+    motion: &'a Rc<Motion>,
+}
+
+impl App {
+    fn now(&self) -> f64 {
+        self.clock.now()
+    }
+
+    pub fn is_liquid(&self) -> bool {
+        self.monitors.first().is_some_and(|m| m.scene.is_liquid())
+    }
+
+    pub fn device_kind(&self) -> DeviceKind {
+        self.gfx.kind()
+    }
+
+    pub fn monitor_count(&self) -> usize {
+        self.monitors.len()
+    }
+
+    fn parts(&self) -> AppParts<'_> {
+        AppParts {
+            hinstance: self.hinstance,
+            comp: &self.comp,
+            gfx: &self.gfx,
+            motion: &self.motion,
+        }
+    }
+
+    /// What the pointer is over right now, and on which monitor.
+    fn hit_now(&mut self, now: f64) -> (Hit, Option<usize>) {
+        // A slider drag owns the pointer wherever it goes.
+        if let Some((_, i)) = self.dragging {
+            return (Hit::ControlPanel, Some(i));
+        }
+        if let Some((_, i)) = self.knob {
+            return (Hit::ControlPanel, Some(i));
+        }
+        let p = cursor_pos();
+        let shape = self.mirror.shape(now);
+        let pressed = self.interaction.is_pressed();
+        // SAFETY: plain query.
+        let under = unsafe { WindowFromPoint(p) };
+        for (i, m) in self.monitors.iter_mut().enumerate() {
+            if under == m.bar && contains(&m.bar_rect, p) {
+                let (x, y) = (
+                    (p.x - m.bar_rect.left) as f32 / m.scale,
+                    (p.y - m.bar_rect.top) as f32 / m.scale,
+                );
+                let bar_width = width(&m.bar_rect) as f32 / m.scale;
+                let hit = match hit_test_bar(&shape, x, y) {
+                    // A status icon opens its page, like the bell.
+                    Hit::Outside if m.scene.status_item_at(bar_width, x).is_some() => Hit::Control,
+                    Hit::Outside => hit_test_bar_right(bar_width, x, y),
+                    chip => chip,
+                };
+                return (hit, Some(i));
+            }
+            let scale = m.scale;
+            for (popup, kind) in [
+                (&mut m.panel, Hit::Panel),
+                (&mut m.control, Hit::ControlPanel),
+            ] {
+                if !popup.visible {
+                    continue;
+                }
+                let (x, y) = (
+                    (p.x - popup.rect.left) as f32 / scale - popup.shift,
+                    (p.y - popup.rect.top) as f32 / scale,
+                );
+                let inside = if kind == Hit::Panel {
+                    hit_test_panel(&shape, x, y)
+                } else {
+                    hit_test_control(&shape, x, y)
+                } != Hit::Outside;
+                let mut over = contains(&popup.rect, p) && inside;
+                if over && popup.transparent {
+                    // Become hittable, then make sure this really is the
+                    // window under the pointer (another topmost window may
+                    // cover it).
+                    popup.set_transparent(false);
+                    // SAFETY: plain query.
+                    over = unsafe { WindowFromPoint(p) } == popup.hwnd;
+                } else if over {
+                    over = under == popup.hwnd;
+                }
+                popup.set_transparent(!over && !pressed);
+                if over {
+                    return (kind, Some(i));
+                }
+            }
+        }
+        (Hit::Outside, None)
+    }
+
+    /// Pointer position inside monitor `i`'s control center window, in DIPs.
+    /// Which page a click at the pointer, on the right end of monitor `i`'s
+    /// bar, asks for: the bell and the date open the notifications.
+    fn bar_page(&self, i: usize) -> Page {
+        let (m, p) = (&self.monitors[i], cursor_pos());
+        let px = (p.x - m.bar_rect.left) as f32 / m.scale;
+        let width = (m.bar_rect.right - m.bar_rect.left) as f32 / m.scale;
+        if let Some(item) = m.scene.status_item_at(width, px) {
+            match item {
+                StatusItem::Battery => Page::Battery,
+                StatusItem::Volume => Page::Sound,
+                StatusItem::Wifi => Page::Wifi,
+                StatusItem::Bluetooth => Page::Bluetooth,
+                StatusItem::Apps => Page::Apps,
+            }
+        } else if opens_calendar(width, px) {
+            Page::Calendar
+        } else if opens_notifications(width, px) {
+            Page::Notifications
+        } else {
+            Page::Main
+        }
+    }
+
+    fn control_point(&self, i: usize) -> (f32, f32) {
+        let (m, p) = (&self.monitors[i], cursor_pos());
+        (
+            (p.x - m.control.rect.left) as f32 / m.scale - m.control.shift,
+            (p.y - m.control.rect.top) as f32 / m.scale,
+        )
+    }
+
+    /// Re-evaluate what is under the pointer. Called on pointer movement and,
+    /// while a shape is animating, on a timer (a shape can move under a still
+    /// pointer).
+    fn pointer_update(&mut self) {
+        let now = self.now();
+        let (hit, monitor) = self.hit_now(now);
+        // Windows gives this app no notification change event (see
+        // island-system/src/notifications.rs), so the count is also read
+        // again whenever the pointer comes onto the bar.
+        if self.last_hit == Hit::Outside && hit != Hit::Outside {
+            if let Some(system) = &self.system {
+                system.refresh_notices();
+            }
+        }
+        self.last_hit = hit;
+        let hot = match (hit, monitor) {
+            (Hit::Panel, Some(i)) if self.interaction.panel() == Panel::Activity => {
+                let m = &self.monitors[i];
+                let p = cursor_pos();
+                let (x, y) = (
+                    (p.x - m.panel.rect.left) as f32 / m.scale,
+                    (p.y - m.panel.rect.top) as f32 / m.scale,
+                );
+                let enabled = m.panel_scene.enabled();
+                m.panel_scene
+                    .button_rects()
+                    .iter()
+                    .position(|(bx, by, bw, bh)| x >= *bx && x < bx + bw && y >= *by && y < by + bh)
+                    .filter(|b| enabled[*b])
+            }
+            _ => None,
+        };
+        if hot != self.hot_button {
+            if let Some(old) = self.hot_button {
+                self.each_panel("button", |p, t| p.set_button(old, false, false, t));
+            }
+            if let Some(new) = hot {
+                let pressed = self.pressed_button == Some(new);
+                self.each_panel("button", |p, t| p.set_button(new, true, pressed, t));
+            }
+            self.hot_button = hot;
+        }
+        let on_button =
+            hit == Hit::Control && monitor.is_none_or(|i| self.bar_page(i) == Page::Main);
+        if on_button != self.button_hot {
+            self.button_hot = on_button;
+            self.sync_control_button();
+        }
+        // The bar item under the pointer is lit, like the button.
+        let tuning = self.tuning;
+        for (i, m) in self.monitors.iter_mut().enumerate() {
+            let zone = if hit == Hit::Control && monitor == Some(i) && on_button {
+                Some(BarScene::control_zone(width(&m.bar_rect) as f32 / m.scale))
+            } else if hit == Hit::Control && monitor == Some(i) {
+                let p = cursor_pos();
+                let px = (p.x - m.bar_rect.left) as f32 / m.scale;
+                let w = width(&m.bar_rect) as f32 / m.scale;
+                let page = if let Some(item) = m.scene.status_item_at(w, px) {
+                    match item {
+                        StatusItem::Battery => Page::Battery,
+                        StatusItem::Volume => Page::Sound,
+                        StatusItem::Wifi => Page::Wifi,
+                        StatusItem::Bluetooth => Page::Bluetooth,
+                        StatusItem::Apps => Page::Apps,
+                    }
+                } else if opens_calendar(w, px) {
+                    Page::Calendar
+                } else {
+                    Page::Notifications
+                };
+                m.page_zone(page)
+            } else {
+                None
+            };
+            diag("hover item", m.scene.set_hover_item(zone, &tuning));
+        }
+        let over = match (hit, monitor, self.dragging) {
+            (Hit::ControlPanel, Some(i), None) if !self.inert => {
+                let (x, y) = self.control_point(i);
+                self.hit_at(x, y)
+                    .filter(|h| !matches!(h, ControlHit::Track(..) | ControlHit::Level(..)))
+            }
+            _ => None,
+        };
+        // The open row menu: its item under the pointer is lit in the
+        // drawing; the menu goes when the pointer leaves the drop-down.
+        let menu_hot = match over {
+            Some(ControlHit::Menu(k)) => Some(k),
+            _ => None,
+        };
+        let left = hit != Hit::ControlPanel && self.sys.apps_armed.is_some();
+        if menu_hot != self.sys.apps_menu_hot || left {
+            self.sys.apps_menu_hot = menu_hot;
+            if left {
+                self.sys.apps_armed = None;
+            }
+            self.push_controls();
+        }
+        let over = over.filter(|h| !matches!(h, ControlHit::Menu(_)));
+        if over != self.hot_control {
+            self.hot_control = over;
+            self.each_control("hover", |c, t| c.hover(over, t));
+        }
+        if let Some((slider, i)) = self.dragging {
+            let value = slider_value(self.control_point(i).0);
+            self.drag_to(slider, value);
+        }
+        if let Some((knob, i)) = self.knob {
+            let value = knob_value(knob, self.control_point(i).0);
+            self.knob_to(knob, value);
+        }
+        if !self.inert {
+            let out = self.interaction.handle(InteractionEvent::Pointer(hit), now);
+            self.apply(out, now);
+        }
+        self.reschedule(now);
+    }
+
+    fn each_panel(&mut self, context: &str, f: impl Fn(&mut PanelScene, &Tuning) -> Result<()>) {
+        let tuning = self.tuning;
+        for m in &mut self.monitors {
+            diag(context, f(&mut m.panel_scene, &tuning));
+        }
+    }
+
+    fn each_control(
+        &mut self,
+        context: &str,
+        f: impl Fn(&mut ControlScene, &Tuning) -> Result<()>,
+    ) {
+        let tuning = self.tuning;
+        for m in &mut self.monitors {
+            diag(context, f(&mut m.control_scene, &tuning));
+        }
+    }
+
+    fn sync_control_button(&mut self) {
+        let (hot, pressed) = (self.button_hot, self.button_pressed);
+        // The button is lit for the control center itself; a page opened
+        // from its own bar item lights that item.
+        let showing = self.interaction.panel() == Panel::Control;
+        let open = showing && self.page == Page::Main;
+        let page = self.page;
+        let tuning = self.tuning;
+        for m in &mut self.monitors {
+            diag(
+                "control button",
+                m.scene.set_control_button(hot, pressed, open, &tuning),
+            );
+            let zone = match (showing, page) {
+                (false, _) => None,
+                (true, Page::Main) => {
+                    let w = width(&m.bar_rect) as f32 / m.scale;
+                    Some(BarScene::control_zone(w))
+                }
+                (true, page) => m.page_zone(page),
+            };
+            diag("active item", m.scene.set_active(zone, &tuning));
+        }
+    }
+
+    fn press_chips(&self, down: bool) {
+        for m in &self.monitors {
+            diag("press", m.scene.press(down, &self.tuning));
+        }
+    }
+
+    fn apply(&mut self, out: InteractionOutput, now: f64) {
+        match out.press {
+            // Press feedback goes to whatever is under the pointer.
+            Some(true) => match self.last_hit {
+                Hit::Main | Hit::Bubble => self.press_chips(true),
+                Hit::Control => {
+                    self.button_pressed = true;
+                    self.sync_control_button();
+                }
+                _ => {}
+            },
+            Some(false) => {
+                self.press_chips(false);
+                if self.button_pressed {
+                    self.button_pressed = false;
+                    self.sync_control_button();
+                }
+            }
+            None => {}
+        }
+        if out.mode.is_some() {
+            self.apply_view(now);
+        }
+    }
+
+    /// Move everything to what the interaction state now asks for.
+    fn apply_view(&mut self, now: f64) {
+        let view = self.interaction.view();
+        let mode = self.interaction.mode();
+        let goal = target_view(view);
+        if mode != self.shown_mode {
+            self.prev_mode = self.shown_mode;
+            self.shown_mode = mode;
+        }
+        self.open_popups(view.panel);
+        // The page is left alone while the drop-down closes (changing it then
+        // showed through the fade); it is chosen again before the next open.
+        let tuning = self.tuning;
+        if tuning.reduced_motion {
+            let fade = Tuning::REDUCED_FADE * tuning.time_scale;
+            self.mirror.snap(goal, now);
+            diag("morph", self.motion.step_to(goal, fade));
+            for m in &self.monitors {
+                diag("fade", m.scene.blink(fade));
+                diag("fade", m.panel_scene.blink(fade));
+                diag("fade", m.control_scene.blink(fade));
+            }
+        } else {
+            let cmds = self.mirror.retarget(goal, &tuning, now);
+            diag("morph", self.motion.morph_to(&cmds));
+        }
+        for m in &mut self.monitors {
+            diag("content", m.scene.show(view, &tuning));
+            diag(
+                "content",
+                m.panel_scene.show(view.panel == Panel::Activity, &tuning),
+            );
+            diag(
+                "content",
+                m.control_scene.show(view.panel == Panel::Control, &tuning),
+            );
+        }
+        self.sync_control_button();
+        if view.panel == Panel::Activity {
+            self.push_media();
+        }
+        self.sync_media_timer();
+        let floor = now + 0.3 * f64::from(tuning.time_scale);
+        self.anim_until = self.mirror.settle_time(0.25).max(floor);
+        self.transitions += 1;
+        if self.lab.is_some() || self.stress.is_some() {
+            self.frames.set_active(true);
+        }
+        if let Some(lab) = &self.lab {
+            lab.sync_state(mode);
+        }
+    }
+
+    /// Show the window of the drop-down that is opening, on the monitor
+    /// whose bar was used last (still closed; the springs open it), and
+    /// start watching the pointer everywhere.
+    fn open_popups(&mut self, panel: Panel) {
+        if panel == Panel::None {
+            return;
+        }
+        let active = self.active.min(self.monitors.len().saturating_sub(1));
+        if let Some(m) = self.monitors.get_mut(active) {
+            if !m.fullscreen {
+                m.place(panel);
+            }
+        }
+        self.set_raw_input(true);
+    }
+
+    /// Hide the windows of drop-downs that have finished closing.
+    fn close_idle_popups(&mut self) {
+        let panel = self.interaction.panel();
+        for m in &mut self.monitors {
+            if panel != Panel::Activity {
+                m.panel.hide();
+            }
+            if panel != Panel::Control {
+                m.control.hide();
+            }
+        }
+        if panel == Panel::None {
+            self.set_raw_input(false);
+        }
+    }
+
+    // ---- real state from the integrations ----
+
+    fn media_view(&self) -> Option<MediaView> {
+        let m = self.sys.media.as_ref()?;
+        let now = std::time::Instant::now();
+        Some(MediaView {
+            title: m.title.clone(),
+            artist: m.artist.clone(),
+            playing: m.playing,
+            timeline: m.position(now).zip(m.timeline.map(|t| t.1)),
+            can_toggle: m.can_toggle,
+            can_next: m.can_next,
+            can_previous: m.can_previous,
+        })
+    }
+
+    fn push_media(&mut self) {
+        let Some(view) = self.media_view() else {
+            return;
+        };
+        let tuning = self.tuning;
+        for m in &mut self.monitors {
+            diag("media", m.scene.set_media(Some(&view)));
+            diag("media", m.panel_scene.set_media(&view, &tuning));
+        }
+    }
+
+    fn push_status(&mut self) {
+        let battery = self
+            .sys
+            .battery
+            .filter(|b| b.present)
+            .map(|b| (b.percent, b.charging));
+        let volume = self.sys.volume;
+        let toggle = |s: RadioState| match s {
+            RadioState::On => Toggle::On,
+            RadioState::Off => Toggle::Off,
+            RadioState::Unavailable => Toggle::Unavailable,
+        };
+        let wifi = (toggle(self.sys.radios[0]), self.sys.wifi_name.is_some());
+        let bluetooth = (
+            toggle(self.sys.radios[1]),
+            self.sys.devices.iter().any(|d| d.connected),
+        );
+        let notices = match &self.sys.notices {
+            Some(Notices::List(list)) => Some(list.len()),
+            Some(Notices::NoAccess) => Some(0),
+            Some(Notices::Unavailable) | None => None,
+        };
+        for m in &mut self.monitors {
+            diag("radios", m.scene.set_radios(wifi, bluetooth));
+            diag("notices", m.scene.set_notices(notices));
+            diag("battery", m.scene.set_battery(battery));
+            if let Some(v) = volume {
+                diag("volume", m.scene.set_volume(v.level, v.muted));
+            }
+        }
+    }
+
+    fn control_view(&self) -> ControlView {
+        let toggle = |s: RadioState| match s {
+            RadioState::On => Toggle::On,
+            RadioState::Off => Toggle::Off,
+            RadioState::Unavailable => Toggle::Unavailable,
+        };
+        let plain = |s: RadioState| match s {
+            RadioState::On => "On",
+            RadioState::Off => "Off",
+            RadioState::Unavailable => "Not available",
+        };
+        let wifi_line = match (self.sys.radios[0], &self.sys.wifi_name) {
+            (RadioState::On, Some(name)) => name.clone(),
+            (RadioState::On, None) => "Not connected".into(),
+            (other, _) => plain(other).into(),
+        };
+        let connected: Vec<&Device> = self.sys.devices.iter().filter(|d| d.connected).collect();
+        let bluetooth_line = match (self.sys.radios[1], connected.as_slice()) {
+            (RadioState::On, [one]) => one.name.clone(),
+            (RadioState::On, [first, rest @ ..]) => format!("{} +{}", first.name, rest.len()),
+            (other, _) => plain(other).into(),
+        };
+        let networks = match &self.sys.networks {
+            None => NetworkList::Loading,
+            Some(Networks::NeedsLocation) => NetworkList::NeedsLocation,
+            Some(Networks::Unavailable) => NetworkList::Unavailable,
+            Some(Networks::List(list)) => NetworkList::Rows(
+                list.iter()
+                    .map(|n| NetworkRow {
+                        name: n.name.clone(),
+                        signal: n.signal,
+                        secured: n.secured,
+                        connected: n.connected,
+                        known: n.profile.is_some(),
+                    })
+                    .collect(),
+            ),
+        };
+        let notices = match &self.sys.notices {
+            None => NoticeList::Loading,
+            Some(Notices::NoAccess) => NoticeList::NoAccess,
+            Some(Notices::Unavailable) => NoticeList::Unavailable,
+            Some(Notices::List(list)) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                NoticeList::Rows(
+                    list.iter()
+                        .skip(self.notice_scroll)
+                        .take(MAX_NOTICES)
+                        .map(|n| NoticeRow {
+                            app: n.app.clone(),
+                            title: n.title.clone(),
+                            body: n.body.clone(),
+                            age: age(now - n.created),
+                            icon: n.icon.as_ref().map(|icon| match icon {
+                                Icon::Encoded(bytes) => IconImage::Encoded(bytes.clone()),
+                                Icon::Pixels(w, h, bgra) => IconImage::Pixels(*w, *h, bgra.clone()),
+                            }),
+                        })
+                        .collect(),
+                    list.len(),
+                )
+            }
+        };
+        let today = local_today();
+        let first_day = first_day_of_week();
+        let (cal_year, cal_month) = self.cal_month;
+        let calendar = CalendarView {
+            year: cal_year,
+            month: cal_month,
+            title: format_date((cal_year, cal_month, 1), "MMMM yyyy"),
+            today,
+            weekday: format_date(today, "dddd"),
+            date: format_date(today, "d MMMM"),
+            time: time_text(),
+            first_day,
+            // 1 January 2024 was a Monday.
+            day_names: std::array::from_fn(|i| {
+                format_date((2024, 1, 1 + first_day + i as u32), "ddd")
+                    .chars()
+                    .take(2)
+                    .collect()
+            }),
+        };
+        ControlView {
+            calendar,
+            notice_scroll: self.notice_scroll,
+            battery: self
+                .sys
+                .battery
+                .filter(|b| b.present)
+                .map(|b| (b.percent, b.charging, b.on_ac)),
+            mic: self.sys.mic,
+            apps: self
+                .sys
+                .apps
+                .iter()
+                .skip(self.sys.apps_scroll)
+                .map(|a| AppRow {
+                    name: a.name.clone(),
+                    icon: a.icon.as_ref().map(|icon| match icon {
+                        Icon::Encoded(bytes) => IconImage::Encoded(bytes.clone()),
+                        Icon::Pixels(w, h, bgra) => IconImage::Pixels(*w, *h, bgra.clone()),
+                    }),
+                })
+                .collect(),
+            apps_armed: self
+                .sys
+                .apps_armed
+                .and_then(|i| i.checked_sub(self.sys.apps_scroll)),
+            apps_menu_hot: self.sys.apps_menu_hot,
+            sound: SoundView {
+                output: self.sys.mixer.output.clone(),
+                input: self.sys.mixer.input.clone(),
+                mic: self
+                    .sys
+                    .mic
+                    .map(|muted| (self.sys.mixer.mic_level.unwrap_or(0.0), muted)),
+                apps: self
+                    .sys
+                    .mixer
+                    .apps
+                    .iter()
+                    .map(|a| (a.name.clone(), a.level, a.muted))
+                    .collect(),
+                outputs: self
+                    .sys
+                    .mixer
+                    .outputs
+                    .iter()
+                    .map(|d| (d.name.clone(), d.default))
+                    .collect(),
+                inputs: self
+                    .sys
+                    .mixer
+                    .inputs
+                    .iter()
+                    .map(|d| (d.name.clone(), d.default))
+                    .collect(),
+            },
+            awake: self.sys.awake,
+            notices,
+            wifi: toggle(self.sys.radios[0]),
+            wifi_line,
+            bluetooth: toggle(self.sys.radios[1]),
+            bluetooth_line,
+            brightness: self.sys.brightness.map(|b| f32::from(b) / 100.0),
+            volume: self.sys.volume.map(|v| (v.level, v.muted)),
+            // Without the position, so the tile is only redrawn for a new
+            // track or play state.
+            media: self.media_view().map(|m| MediaView {
+                timeline: None,
+                ..m
+            }),
+            networks,
+            devices: self
+                .sys
+                .devices
+                .iter()
+                .map(|d| DeviceRow {
+                    name: d.name.clone(),
+                    connected: d.connected,
+                })
+                .collect(),
+            note: self.sys.note.clone(),
+        }
+    }
+
+    /// Show a page of the control center. Opening the Wi-Fi list looks for
+    /// networks (Windows may ask for location access the first time).
+    /// A click anywhere outside the bar and its drop-downs closes whatever
+    /// is open. The click itself still reaches the app under it. Raw input
+    /// arrives for presses as well as movement; the button state is the
+    /// physical one.
+    /// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getasynckeystate>
+    fn close_on_outside_click(&mut self) {
+        if self.inert
+            || self.last_hit != Hit::Outside
+            || self.dragging.is_some()
+            || self.knob.is_some()
+            || self.interaction.panel() == Panel::None
+        {
+            return;
+        }
+        // SAFETY: plain queries.
+        let down = unsafe {
+            GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+        };
+        if down {
+            self.close_panel();
+        }
+    }
+
+    /// The wheel scrolls the notifications, a row per notch.
+    fn on_wheel(&mut self, delta: i32) {
+        if self.page == Page::Apps && delta != 0 {
+            let most = self.sys.apps.len().saturating_sub(MAX_ROWS);
+            let rows = (delta.unsigned_abs() as usize).div_ceil(120);
+            let to = if delta < 0 {
+                (self.sys.apps_scroll + rows).min(most)
+            } else {
+                self.sys.apps_scroll.saturating_sub(rows)
+            };
+            if to != self.sys.apps_scroll {
+                self.sys.apps_scroll = to;
+                self.push_controls();
+            }
+            return;
+        }
+        if self.page != Page::Notifications || delta == 0 {
+            return;
+        }
+        let total = match &self.sys.notices {
+            Some(Notices::List(list)) => list.len(),
+            _ => 0,
+        };
+        let most = total.saturating_sub(MAX_NOTICES);
+        let rows = (delta.unsigned_abs() as usize).div_ceil(120);
+        let to = if delta < 0 {
+            (self.notice_scroll + rows).min(most)
+        } else {
+            self.notice_scroll.saturating_sub(rows)
+        };
+        if to != self.notice_scroll {
+            self.notice_scroll = to;
+            self.push_controls();
+        }
+    }
+
+    /// What a point of the open drop-down (its window's DIPs) lands on:
+    /// the open row menu first, then the page under it.
+    fn hit_at(&self, x: f32, y: f32) -> Option<ControlHit> {
+        if self.page == Page::Apps {
+            let row = self
+                .sys
+                .apps_armed
+                .and_then(|i| i.checked_sub(self.sys.apps_scroll))
+                .filter(|r| *r < MAX_ROWS);
+            if let Some(k) = row.and_then(|r| app_menu_hit(r, x, y)) {
+                return Some(ControlHit::Menu(k));
+            }
+        }
+        control_hit(self.page, x, y)
+    }
+
+    /// A right click in a drop-down: on a row of the background-apps list
+    /// it opens that row's menu (again on the same row: closes it).
+    fn on_right_click(&mut self, hwnd: HWND) {
+        if let Some(i) = self.monitors.iter().position(|m| m.control.hwnd == hwnd) {
+            let (x, y) = self.control_point(i);
+            self.right_click_at(x, y);
+        }
+    }
+
+    fn right_click_at(&mut self, x: f32, y: f32) {
+        if self.page != Page::Apps {
+            return;
+        }
+        let row = match control_hit(self.page, x, y) {
+            Some(ControlHit::Row(row) | ControlHit::Disconnect(row)) => {
+                Some(row + self.sys.apps_scroll)
+            }
+            _ => None,
+        };
+        let row = row.filter(|r| *r < self.sys.apps.len());
+        self.sys.apps_armed = row.filter(|r| self.sys.apps_armed != Some(*r));
+        self.sys.apps_menu_hot = None;
+        self.push_controls();
+    }
+
+    fn set_page(&mut self, page: Page) {
+        if self.page == page {
+            return;
+        }
+        self.page = page;
+        self.sys.note.clear();
+        if page == Page::Wifi {
+            self.scan_wifi();
+        }
+        if matches!(page, Page::Sound | Page::Output | Page::Input) {
+            if let Some(system) = &self.system {
+                system.refresh_mixer();
+            }
+        }
+        if page == Page::Apps {
+            self.sys.apps_armed = None;
+            self.sys.apps_scroll = 0;
+            if let Some(system) = &self.system {
+                system.refresh_apps();
+            }
+        }
+        if page == Page::Calendar {
+            let (year, month, _) = local_today();
+            self.cal_month = (year, month);
+        }
+        if page == Page::Notifications {
+            self.notice_scroll = 0;
+            if let Some(system) = &self.system {
+                system.refresh_notices();
+            }
+        }
+        self.push_controls();
+        self.sync_control_button();
+        self.hot_control = None;
+        self.each_control("page", |c, t| {
+            c.hover(None, t)?;
+            c.set_page(page, t)
+        });
+    }
+
+    fn scan_wifi(&mut self) {
+        if self.sys.radios[0] == RadioState::On {
+            if let Some(system) = &self.system {
+                system.scan_wifi();
+            }
+        }
+    }
+
+    /// Previous, play / pause or next (0, 1, 2) on the current session.
+    fn media_button(&mut self, i: usize) {
+        let action = [
+            MediaAction::Previous,
+            MediaAction::TogglePlay,
+            MediaAction::Next,
+        ][i.min(2)];
+        let allowed = self.sys.media.as_ref().is_some_and(|m| match action {
+            MediaAction::Previous => m.can_previous,
+            MediaAction::TogglePlay => m.can_toggle,
+            MediaAction::Next => m.can_next,
+        });
+        if !allowed {
+            return;
+        }
+        if let Some(system) = &self.system {
+            system.media(action);
+        }
+        if action == MediaAction::TogglePlay {
+            // Show it at once; the session's own report confirms or
+            // corrects it.
+            if let Some(m) = &mut self.sys.media {
+                let at = std::time::Instant::now();
+                m.timeline = m.position(at).zip(m.timeline.map(|t| t.1));
+                m.at = at;
+                m.playing = !m.playing;
+            }
+            self.push_media();
+            self.push_controls();
+            self.sync_media_timer();
+        }
+    }
+
+    /// A full click on something in the control center.
+    fn control_clicked(&mut self, hit: ControlHit) {
+        // With a row menu open, a click anywhere else only closes it.
+        if self.sys.apps_armed.is_some() && !matches!(hit, ControlHit::Menu(_)) {
+            self.sys.apps_armed = None;
+            self.sys.apps_menu_hot = None;
+            self.push_controls();
+            return;
+        }
+        match hit {
+            // An item of a background app's menu, in `APP_MENU` order.
+            ControlHit::Menu(k) => {
+                let app = self
+                    .sys
+                    .apps_armed
+                    .and_then(|i| self.sys.apps.get(i))
+                    .map(|a| a.path.clone());
+                self.sys.apps_armed = None;
+                self.sys.apps_menu_hot = None;
+                if let (Some(path), Some(system)) = (app, &self.system) {
+                    match k {
+                        0 => open_target(path),
+                        1 => system.quit_app(&path),
+                        2 => system.end_app(&path),
+                        _ => {
+                            // Explorer's own switch for "open the folder
+                            // with this item selected".
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(format!("/select,{path}"))
+                                .spawn();
+                        }
+                    }
+                }
+                self.push_controls();
+            }
+            ControlHit::WifiToggle => self.toggle_radio(0),
+            ControlHit::BluetoothToggle => self.toggle_radio(1),
+            ControlHit::WifiList => self.set_page(Page::Wifi),
+            ControlHit::BluetoothList => self.set_page(Page::Bluetooth),
+            ControlHit::Mute => self.toggle_mute(),
+            ControlHit::Media(i) => self.media_button(i),
+            ControlHit::Back => self.set_page(match self.page {
+                Page::Output | Page::Input => Page::Sound,
+                _ => Page::Main,
+            }),
+            ControlHit::Pick(input) => {
+                self.set_page(if input { Page::Input } else { Page::Output })
+            }
+            // A background program: start it again, which brings a
+            // single-instance app's window up.
+            ControlHit::Row(i) if self.page == Page::Apps => {
+                if let Some(app) = self.sys.apps.get(i + self.sys.apps_scroll) {
+                    open_target(app.path.clone());
+                }
+            }
+            // Its "more" button opens the row's menu, like a right click.
+            ControlHit::Disconnect(i) if self.page == Page::Apps => {
+                self.sys.apps_armed =
+                    Some(i + self.sys.apps_scroll).filter(|r| *r < self.sys.apps.len());
+                self.sys.apps_menu_hot = None;
+                self.push_controls();
+            }
+            ControlHit::Row(i) if matches!(self.page, Page::Output | Page::Input) => {
+                let list = if self.page == Page::Output {
+                    &mut self.sys.mixer.outputs
+                } else {
+                    &mut self.sys.mixer.inputs
+                };
+                let Some(id) = list.get(i).filter(|d| !d.default).map(|d| d.id.clone()) else {
+                    return;
+                };
+                // Shown at once; the list read back afterwards confirms it.
+                for (n, device) in list.iter_mut().enumerate() {
+                    device.default = n == i;
+                }
+                self.sys.note.clear();
+                if let Some(system) = &self.system {
+                    system.set_default_sound_device(&id);
+                }
+                self.push_controls();
+            }
+            ControlHit::Mic => {
+                if let Some(muted) = &mut self.sys.mic {
+                    *muted = !*muted;
+                    if let Some(system) = &self.system {
+                        system.set_mic_mute(*muted);
+                    }
+                    self.push_controls();
+                }
+            }
+            ControlHit::AppMute(i) => {
+                if let Some(app) = self.sys.mixer.apps.get_mut(i) {
+                    app.muted = !app.muted;
+                    if let Some(system) = &self.system {
+                        system.set_app_muted(&app.name, app.muted);
+                    }
+                    self.push_controls();
+                }
+            }
+            // A level acts on the press, not the release.
+            ControlHit::Level(..) => {}
+            ControlHit::Month(delta) => {
+                let (year, month) = self.cal_month;
+                self.cal_month = island_core::calendar::shift(year, month, delta);
+                self.push_controls();
+            }
+            ControlHit::Today => {
+                let (year, month, _) = local_today();
+                self.cal_month = (year, month);
+                self.push_controls();
+            }
+            ControlHit::Awake => self.set_awake(!self.sys.awake),
+            ControlHit::Lock => {
+                self.close_panel();
+                // "Because the function executes asynchronously, a nonzero
+                // return value indicates that the operation has been
+                // initiated": it does not wait.
+                // <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-lockworkstation>
+                // SAFETY: no arguments.
+                let _ = unsafe { LockWorkStation() };
+            }
+            ControlHit::Snip => {
+                self.close_panel();
+                // <https://learn.microsoft.com/windows/apps/develop/launch/launch-snipping-tool>
+                open_uri("ms-screenclip://capture/image?rectangle&user-agent=CrestIsland");
+            }
+            ControlHit::Settings => {
+                self.close_panel();
+                open_uri("ms-settings:");
+            }
+            // "Clear all": only when there is something to clear.
+            ControlHit::Switch if self.page == Page::Notifications => {
+                if let Some(Notices::List(list)) = &mut self.sys.notices {
+                    if !list.is_empty() {
+                        list.clear();
+                        self.notice_scroll = 0;
+                        if let Some(system) = &self.system {
+                            system.clear_notices();
+                        }
+                        self.push_status();
+                        self.push_controls();
+                    }
+                }
+            }
+            // A notification: bring up the app it came from. Windows has no
+            // API for acting on another app's notification itself.
+            ControlHit::Row(i) if self.page == Page::Notifications => {
+                let id = match &self.sys.notices {
+                    Some(Notices::List(list)) => list
+                        .get(self.notice_scroll + i)
+                        .map(|n| n.app_id.clone())
+                        .filter(|id| !id.is_empty()),
+                    _ => None,
+                };
+                let title = match &self.sys.notices {
+                    Some(Notices::List(list)) => list
+                        .get(self.notice_scroll + i)
+                        .map(|n| n.title.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if id.is_some() || looks_like_file(&title) {
+                    self.close_panel();
+                    open_notice(title, id);
+                }
+            }
+            ControlHit::Dismiss(i) => {
+                let i = self.notice_scroll + i;
+                if let Some(Notices::List(list)) = &mut self.sys.notices {
+                    if i < list.len() {
+                        let id = list.remove(i).id;
+                        self.notice_scroll = self
+                            .notice_scroll
+                            .min(list.len().saturating_sub(MAX_NOTICES));
+                        if let Some(system) = &self.system {
+                            system.dismiss_notice(id);
+                        }
+                        self.push_status();
+                        self.push_controls();
+                    }
+                }
+            }
+            // Only these two pages have a radio switch: never guess one.
+            ControlHit::Switch if matches!(self.page, Page::Wifi | Page::Bluetooth) => {
+                self.toggle_radio(usize::from(self.page == Page::Bluetooth))
+            }
+            ControlHit::Switch => {}
+            ControlHit::Row(i) if self.page == Page::Wifi && i < MAX_ROWS => {
+                let Some(Networks::List(list)) = &self.sys.networks else {
+                    return;
+                };
+                let Some(Network {
+                    connected, profile, ..
+                }) = list.get(i)
+                else {
+                    return;
+                };
+                match (connected, profile) {
+                    (true, _) => {}
+                    (false, Some(profile)) => {
+                        if let Some(system) = &self.system {
+                            system.connect_wifi(profile);
+                        }
+                        self.sys.note = "Connecting\u{2026}".into();
+                        self.push_controls();
+                    }
+                    // It needs a password: Windows' own network list asks
+                    // for it.
+                    (false, None) => open_uri("ms-availablenetworks:"),
+                }
+            }
+            ControlHit::Disconnect(i) => {
+                let connected = matches!(
+                    &self.sys.networks,
+                    Some(Networks::List(list)) if list.get(i).is_some_and(|n| n.connected)
+                );
+                if connected {
+                    if let Some(system) = &self.system {
+                        system.disconnect_wifi();
+                    }
+                    self.sys.note = "Disconnecting\u{2026}".into();
+                    self.push_controls();
+                } else {
+                    self.control_clicked(ControlHit::Row(i));
+                }
+            }
+            // Windows offers no way to connect a paired device from an app.
+            ControlHit::Row(_) => {}
+            ControlHit::Footer => open_uri(match self.page {
+                Page::Wifi if self.sys.networks == Some(Networks::NeedsLocation) => {
+                    "ms-settings:privacy-location"
+                }
+                Page::Wifi => "ms-settings:network-wifi",
+                Page::Notifications => "ms-settings:notifications",
+                Page::Calendar => "ms-settings:dateandtime",
+                Page::Sound | Page::Output | Page::Input => "ms-settings:sound",
+                Page::Battery => "ms-settings:powersleep",
+                Page::Apps => "taskmgr.exe",
+                _ => "ms-settings:bluetooth",
+            }),
+            ControlHit::Track(..) => {}
+        }
+    }
+
+    /// Close the open drop-down after an action in it.
+    fn close_panel(&mut self) {
+        let now = self.now();
+        self.signal(InteractionEvent::Close, now);
+    }
+
+    /// Hold the PC and its display awake, or stop. The request belongs to
+    /// this (the UI) thread and is cleared with `ES_CONTINUOUS` alone; it
+    /// "cannot be used to prevent the user from putting the computer to sleep".
+    /// <https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate>
+    fn set_awake(&mut self, on: bool) {
+        let flags = if on {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: plain call; returns the previous state, or 0 on failure.
+        let ok = unsafe { SetThreadExecutionState(flags) }.0 != 0;
+        if ok {
+            self.sys.awake = on;
+        }
+        self.push_controls();
+    }
+
+    fn push_controls(&mut self) {
+        let view = self.control_view();
+        let held = self.dragging.map(|d| d.0);
+        self.each_control("controls", |c, t| c.set_state(&view, held, t));
+    }
+
+    fn push_all(&mut self) {
+        self.push_media();
+        self.push_status();
+        self.push_controls();
+    }
+
+    fn signal(&mut self, ev: InteractionEvent, now: f64) {
+        let out = self.interaction.handle(ev, now);
+        self.apply(out, now);
+    }
+
+    /// Drain what the background integrations reported.
+    fn on_system(&mut self) {
+        let mut events = Vec::new();
+        if let Some(system) = &self.system {
+            while let Some(e) = system.poll() {
+                events.push(e);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let (mut media, mut status, mut controls) = (false, false, false);
+        for event in events {
+            match event {
+                Event::Volume(v) => {
+                    let changed = match (v, self.sys.volume) {
+                        (Some(a), Some(b)) => {
+                            (a.level - b.level).abs() > 0.004 || a.muted != b.muted
+                        }
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    // Volume changed from outside (keys, another app): bring
+                    // the volume chip out for a moment.
+                    let announce = self.sys.volume_seen
+                        && changed
+                        && v.is_some_and(|v| !v.own)
+                        && self.dragging.is_none()
+                        && !self.fixed
+                        && self.interaction.panel() != Panel::Control;
+                    self.sys.volume = v;
+                    self.sys.volume_seen = true;
+                    (status, controls) = (true, true);
+                    if announce {
+                        self.push_status();
+                        self.signal(InteractionEvent::Second, now);
+                    }
+                }
+                Event::Battery(b) => {
+                    self.sys.battery = Some(b);
+                    (status, controls) = (true, true);
+                }
+                Event::Radio(kind, state) => {
+                    self.sys.radios[usize::from(kind == RadioKind::Bluetooth)] = state;
+                    controls = true;
+                    if kind == RadioKind::Wifi {
+                        self.sys.networks = None;
+                        if self.page == Page::Wifi {
+                            self.scan_wifi();
+                        }
+                    }
+                }
+                Event::RadioFailed(kind, why) => {
+                    let name = if kind == RadioKind::Wifi {
+                        "Wi-Fi"
+                    } else {
+                        "Bluetooth"
+                    };
+                    self.sys.note = format!("{name}: {why}");
+                    controls = true;
+                }
+                Event::Brightness(b) => {
+                    self.sys.brightness = b;
+                    controls = true;
+                }
+                Event::BrightnessFailed(why) => {
+                    self.sys.note = format!("Brightness: {why}");
+                    controls = true;
+                }
+                Event::Media(m) => {
+                    // The media session lives in the control center's
+                    // tile only: the bar has no media chip (user's choice).
+                    self.sys.media = m;
+                    media = true;
+                }
+                Event::MediaFailed(why) => {
+                    self.sys.note = format!("Media: {why}");
+                    (media, controls) = (true, true);
+                }
+                Event::WifiName(name) => {
+                    self.sys.wifi_name = name;
+                    self.sys.note.clear();
+                    controls = true;
+                    // The list marks the connected network: refresh it.
+                    if self.page == Page::Wifi {
+                        self.scan_wifi();
+                    }
+                }
+                Event::Networks(list) => {
+                    self.sys.networks = Some(list);
+                    controls = true;
+                }
+                Event::WifiFailed(why) => {
+                    self.sys.note = why.into();
+                    controls = true;
+                }
+                Event::Devices(list) => {
+                    self.sys.devices = list;
+                    controls = true;
+                }
+                Event::Mic(mic) => {
+                    self.sys.mic = mic;
+                    controls = true;
+                }
+                Event::SoundFailed(why) => {
+                    self.sys.note = why.to_owned();
+                    controls = true;
+                }
+                Event::Apps(apps) => {
+                    self.sys.apps = apps;
+                    self.sys.apps_armed = None;
+                    let most = self.sys.apps.len().saturating_sub(MAX_ROWS);
+                    self.sys.apps_scroll = self.sys.apps_scroll.min(most);
+                    controls = true;
+                }
+                Event::AppsFailed(why) => {
+                    self.sys.note = why.to_owned();
+                    controls = true;
+                }
+                Event::Mixer(mixer) => {
+                    // Not while a level is being dragged: it would jump back.
+                    if self.knob.is_none() {
+                        self.sys.mixer = mixer;
+                        controls = true;
+                    }
+                }
+                Event::Notices(notices) => {
+                    if let Notices::List(list) = &notices {
+                        self.notice_scroll = self
+                            .notice_scroll
+                            .min(list.len().saturating_sub(MAX_NOTICES));
+                    }
+                    self.sys.notices = Some(notices);
+                    controls = true;
+                }
+            }
+        }
+        if media {
+            self.push_media();
+            self.sync_media_timer();
+            controls = true;
+        }
+        if status || controls {
+            self.push_status();
+        }
+        if controls {
+            self.push_controls();
+        }
+        self.reschedule(now);
+    }
+
+    /// The position in the open media panel advances once a second; nothing
+    /// is drawn for it while the panel is closed.
+    fn sync_media_timer(&mut self) {
+        let wanted = self.interaction.panel() == Panel::Activity
+            && self.sys.media.as_ref().is_some_and(|m| m.playing);
+        if wanted == self.media_timer {
+            return;
+        }
+        self.media_timer = wanted;
+        // SAFETY: timer on our own window.
+        unsafe {
+            if wanted {
+                SetTimer(Some(self.hwnd), TIMER_MEDIA, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MEDIA);
+            }
+        }
+    }
+
+    /// A Sound page level is being dragged to `value`: show it at once and
+    /// ask Windows.
+    fn knob_to(&mut self, knob: Knob, value: f32) {
+        let Some(system) = &self.system else { return };
+        match knob {
+            Knob::Mic => {
+                if self.sys.mic.is_none() {
+                    return;
+                }
+                self.sys.mixer.mic_level = Some(value);
+                system.set_mic_level(value);
+            }
+            Knob::App(i) => {
+                let Some(app) = self.sys.mixer.apps.get_mut(i) else {
+                    return;
+                };
+                if app.muted {
+                    app.muted = false;
+                    system.set_app_muted(&app.name, false);
+                }
+                app.level = value;
+                system.set_app_volume(&app.name, value);
+            }
+        }
+        self.push_controls();
+    }
+
+    /// A slider is being dragged to `value`: show it at once and ask Windows.
+    fn drag_to(&mut self, slider: Slider, value: f32) {
+        self.each_control("slider", |c, t| c.set_slider(slider, value, false, t));
+        let Some(system) = &self.system else { return };
+        match slider {
+            Slider::Volume => {
+                if let Some(v) = &mut self.sys.volume {
+                    if v.muted {
+                        system.set_muted(false);
+                        v.muted = false;
+                    }
+                    v.level = value;
+                }
+                system.set_volume(value);
+                if self.page == Page::Sound {
+                    self.push_controls();
+                }
+            }
+            Slider::Brightness => {
+                let percent = (value * 100.0).round() as u8;
+                if self.sys.brightness != Some(percent) {
+                    self.sys.brightness = Some(percent);
+                    system.set_brightness(percent);
+                }
+            }
+        }
+    }
+
+    /// Flip a radio: show the new state at once, then Windows confirms it or
+    /// the reason it refused is shown and the toggle goes back.
+    fn toggle_radio(&mut self, index: usize) {
+        let kind = if index == 0 {
+            RadioKind::Wifi
+        } else {
+            RadioKind::Bluetooth
+        };
+        let on = match self.sys.radios[index] {
+            RadioState::On => false,
+            RadioState::Off => true,
+            RadioState::Unavailable => return,
+        };
+        self.sys.radios[index] = if on { RadioState::On } else { RadioState::Off };
+        self.sys.note.clear();
+        if let Some(system) = &self.system {
+            system.set_radio(kind, on);
+        }
+        self.push_controls();
+    }
+
+    fn toggle_mute(&mut self) {
+        let Some(v) = &mut self.sys.volume else {
+            return;
+        };
+        v.muted = !v.muted;
+        let muted = v.muted;
+        if let Some(system) = &self.system {
+            system.set_muted(muted);
+        }
+        self.push_status();
+        self.push_controls();
+    }
+
+    /// Mouse movement anywhere, without hooks or polling, only while a panel
+    /// is open: a click-through window gets no mouse messages of its own.
+    /// <https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-rawinputdevice>
+    fn set_raw_input(&mut self, on: bool) {
+        if self.raw_input == on {
+            return;
+        }
+        let device = if on {
+            RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: self.hwnd,
+            }
+        } else {
+            RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            }
+        };
+        // SAFETY: one correctly sized device entry.
+        let r = unsafe {
+            RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        };
+        match r {
+            Ok(()) => self.raw_input = on,
+            Err(e) => eprintln!("crest-island: raw input: {e}"),
+        }
+    }
+
+    fn reschedule(&mut self, now: f64) {
+        // SAFETY: timers on our own window.
+        unsafe {
+            match self.interaction.deadline() {
+                Some(t) => {
+                    let ms = ((t - now) * 1000.0).ceil().max(1.0) as u32;
+                    SetTimer(Some(self.hwnd), TIMER_DEADLINE, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_DEADLINE);
+                }
+            }
+            if now < self.anim_until && !self.anim_timer {
+                self.anim_timer = true;
+                SetTimer(Some(self.hwnd), TIMER_ANIM, 15, None);
+            }
+        }
+    }
+
+    fn on_anim_tick(&mut self) {
+        let now = self.now();
+        self.pointer_update();
+        if now >= self.anim_until {
+            self.anim_timer = false;
+            // SAFETY: timer on our own window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.close_idle_popups();
+            if self.stress.is_none() {
+                self.frames.set_active(false);
+            }
+            if let Some(lab) = &self.lab {
+                lab.refresh_stats(&self.frames);
+            }
+        }
+    }
+
+    fn on_mouse_move(&mut self, hwnd: HWND) {
+        if self.tracking != Some(hwnd.0 as isize) {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: t is a valid, correctly sized struct.
+            if unsafe { TrackMouseEvent(&mut t) }.is_ok() {
+                self.tracking = Some(hwnd.0 as isize);
+            }
+        }
+        self.pointer_update();
+    }
+
+    fn on_mouse_leave(&mut self, hwnd: HWND) {
+        if self.tracking == Some(hwnd.0 as isize) {
+            self.tracking = None;
+        }
+        self.pointer_update();
+    }
+
+    fn on_mouse_down(&mut self, hwnd: HWND, l: LPARAM) {
+        let now = self.now();
+        let found = self
+            .monitors
+            .iter()
+            .position(|m| m.bar == hwnd || m.panel.hwnd == hwnd || m.control.hwnd == hwnd);
+        if let Some(i) = found {
+            if self.monitors[i].bar == hwnd {
+                self.active = i;
+            }
+            if let Some(log) = &mut self.click_log {
+                // The click's own coordinates, not wherever the pointer is now.
+                let m = &self.monitors[i];
+                let origin = if m.bar == hwnd {
+                    &m.bar_rect
+                } else if m.panel.hwnd == hwnd {
+                    &m.panel.rect
+                } else {
+                    &m.control.rect
+                };
+                let x = (l.0 & 0xFFFF) as i16 as i32 + origin.left;
+                let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32 + origin.top;
+                let _ = writeln!(log, "{x},{y}");
+                let _ = log.flush();
+            }
+        }
+        // SAFETY: capture on our own window so the release always arrives.
+        unsafe {
+            SetCapture(hwnd);
+        }
+        self.pointer_update();
+        if let Some(i) = self.hot_button {
+            self.pressed_button = Some(i);
+            self.each_panel("button", |p, t| p.set_button(i, true, true, t));
+        }
+        if let (Hit::ControlPanel, Some(i), false) = (self.last_hit, found, self.inert) {
+            let (x, y) = self.control_point(i);
+            match self.hit_at(x, y) {
+                Some(ControlHit::Track(slider, value)) => {
+                    let live = match slider {
+                        Slider::Volume => self.sys.volume.is_some(),
+                        Slider::Brightness => self.sys.brightness.is_some(),
+                    };
+                    if live {
+                        self.dragging = Some((slider, i));
+                        self.drag_to(slider, value);
+                    }
+                }
+                Some(ControlHit::Level(knob, value)) => {
+                    self.knob = Some((knob, i));
+                    self.knob_to(knob, value);
+                }
+                other => self.pressed_control = other,
+            }
+            let tile = self.pressed_control.and_then(ControlHit::tile);
+            self.each_control("press", |c, t| c.press(tile, t));
+        }
+        self.bar_press = match (self.last_hit, found) {
+            (Hit::Control, Some(i)) if !self.inert => Some(self.bar_page(i)),
+            _ => None,
+        };
+        if !self.inert {
+            let out = self.interaction.handle(InteractionEvent::Down, now);
+            self.apply(out, now);
+        }
+        self.reschedule(now);
+    }
+
+    fn on_mouse_up(&mut self) {
+        let now = self.now();
+        // SAFETY: releasing our own capture.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let Some(i) = self.pressed_button.take() {
+            let still_over = self.hot_button == Some(i);
+            self.each_panel("button", |p, t| p.set_button(i, still_over, false, t));
+            if still_over {
+                self.media_button(i);
+            }
+        }
+        let was_dragging = self.dragging.take();
+        if self.knob.take().is_some() {
+            // Confirm what Windows now has.
+            if let Some(system) = &self.system {
+                system.refresh_mixer();
+            }
+        }
+        if let Some(pressed) = self.pressed_control.take() {
+            self.each_control("press", |c, t| c.press(None, t));
+            // It acts only if the release landed on the same control.
+            let landed = self
+                .monitors
+                .iter()
+                .position(|m| m.control.visible)
+                .filter(|_| self.last_hit == Hit::ControlPanel)
+                .and_then(|i| {
+                    let (x, y) = self.control_point(i);
+                    self.hit_at(x, y)
+                });
+            if landed == Some(pressed) {
+                self.control_clicked(pressed);
+            }
+        }
+        if was_dragging.is_some() {
+            self.push_status();
+            self.push_controls();
+        }
+        if !self.inert {
+            // The bell while the controls are showing (or the button while
+            // the notifications are): change page, do not close.
+            let bar_press = self.bar_press.take();
+            let open = self.interaction.panel() == Panel::Control;
+            // Decide the page and the place before anything shows, so the
+            // drop-down opens where it belongs, already on its page.
+            if let (Some(page), true) = (bar_press, self.last_hit == Hit::Control) {
+                let active = self.active.min(self.monitors.len().saturating_sub(1));
+                if let Some(m) = self.monitors.get_mut(active) {
+                    m.control_anchor = m.page_zone(page).map(|(l, r)| (l + r) * 0.5);
+                }
+                if !open {
+                    self.set_page(page);
+                }
+            } else if !open {
+                // Opened some other way (the volume chip): the main page.
+                self.set_page(Page::Main);
+            }
+            let ev = match bar_press {
+                Some(page) if open && page != self.page && self.last_hit == Hit::Control => {
+                    InteractionEvent::CancelPress
+                }
+                _ => InteractionEvent::Up,
+            };
+            let out = self.interaction.handle(ev, now);
+            self.apply(out, now);
+            if let Some(page) = bar_press {
+                if self.interaction.panel() == Panel::Control && self.last_hit == Hit::Control {
+                    // Already open on another item: glide under this one,
+                    // and the pages follow the same way.
+                    let active = self.active.min(self.monitors.len().saturating_sub(1));
+                    if let Some(m) = self.monitors.get_mut(active) {
+                        if open && m.control.visible {
+                            m.place(Panel::Control);
+                        }
+                    }
+                    self.set_page(page);
+                }
+            }
+        }
+        self.pointer_update();
+    }
+
+    /// Show a mode regardless of the pointer (lab buttons, tests, stress).
+    pub fn goto(&mut self, mode: Mode) {
+        use InteractionEvent as E;
+        for m in &mut self.monitors {
+            m.control_anchor = None;
+        }
+        if self.interaction.panel() != Panel::Control {
+            self.set_page(Page::Main);
+        }
+        let now = self.now();
+        let events = match mode {
+            Mode::Expanded => vec![E::PinControl(false), E::Pin(true)],
+            Mode::Control => vec![E::Pin(false), E::PinControl(true)],
+            Mode::Peek => vec![E::Pin(false), E::PinControl(false), E::Peek],
+            base => vec![
+                E::EndPeek,
+                E::EndSecond,
+                E::SetBase(base),
+                E::Pin(false),
+                E::PinControl(false),
+            ],
+        };
+        for ev in events {
+            self.signal(ev, now);
+        }
+        self.reschedule(now);
+    }
+
+    /// Play the last transition again: step back, then forward.
+    pub fn replay(&mut self) {
+        let (from, to) = (self.prev_mode, self.shown_mode);
+        if from == to {
+            return;
+        }
+        self.goto(from);
+        self.replay_to = Some(to);
+        let wait = ((self.anim_until - self.now()).max(0.0) + 0.15) * 1000.0;
+        // SAFETY: timer on our own window.
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_REPLAY, wait as u32, None);
+        }
+    }
+
+    pub fn set_trigger(&mut self, trigger: ExpandTrigger) {
+        self.trigger = trigger;
+        let now = self.now();
+        let out = self
+            .interaction
+            .handle(InteractionEvent::SetTrigger(trigger), now);
+        self.apply(out, now);
+        self.reschedule(now);
+    }
+
+    pub fn set_stress(&mut self, on: bool) {
+        if on == self.stress.is_some() {
+            return;
+        }
+        if on {
+            self.frames.reset();
+            self.stress = Some(Stress {
+                rng: Rng(0x9E37_79B9_7F4A_7C15),
+                until: None,
+                report: None,
+                start_memory: memory_usage(),
+            });
+            self.frames.set_active(true);
+            // SAFETY: timer on our own window.
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_STRESS, 50, None);
+            }
+        } else {
+            self.stress = None;
+            // SAFETY: timer on our own window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_STRESS);
+            }
+        }
+    }
+
+    fn on_stress_tick(&mut self) {
+        let now = self.now();
+        let Some(stress) = &mut self.stress else {
+            return;
+        };
+        if stress.until.is_some_and(|t| now >= t) {
+            self.finish_stress();
+            return;
+        }
+        let mode = Mode::ALL[stress.rng.range(0, Mode::ALL.len() as u64) as usize];
+        // Mostly rapid interruptions, sometimes long enough to settle.
+        let next = if stress.rng.range(0, 10) < 7 {
+            stress.rng.range(20, 220)
+        } else {
+            stress.rng.range(300, 900)
+        };
+        // SAFETY: timer on our own window.
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_STRESS, next as u32, None);
+        }
+        self.goto(mode);
+    }
+
+    fn finish_stress(&mut self) {
+        let Some(stress) = self.stress.take() else {
+            return;
+        };
+        self.frames.set_active(false);
+        let stats = self.frames.snapshot();
+        let (ws, private) = memory_usage();
+        let text = format!(
+            "stress report\n\
+             duration_s: {:.1}\ntransitions: {}\nmonitors: {}\n\
+             dwm_refresh_ms: {:.3}\ndwm_intervals: {}\ndwm_avg_ms: {:.3}\ndwm_max_ms: {:.3}\n\
+             dwm_late_intervals (>1.5x refresh): {}\n\
+             working_set_start_mb: {:.1}\nworking_set_end_mb: {:.1}\n\
+             private_start_mb: {:.1}\nprivate_end_mb: {:.1}\n\
+             liquid_outline: {}\ndevice: {:?}\n",
+            self.now(),
+            self.transitions,
+            self.monitors.len(),
+            stats.refresh_ms,
+            stats.count,
+            stats.average_ms(),
+            stats.max_ms,
+            stats.late,
+            stress.start_memory.0 as f64 / 1048576.0,
+            ws as f64 / 1048576.0,
+            stress.start_memory.1 as f64 / 1048576.0,
+            private as f64 / 1048576.0,
+            self.is_liquid(),
+            self.device_kind(),
+        );
+        // SAFETY: timer on our own window.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_STRESS);
+        }
+        if let Some(path) = &stress.report {
+            let _ = std::fs::write(path, text);
+            // A timed run with a report is a batch job: exit when done.
+            self.shutdown();
+        }
+    }
+
+    fn on_cmd(&mut self, cmd: usize, value: isize) {
+        match cmd {
+            CMD_GOTO => self.goto(mode_from_index(value)),
+            CMD_SLOW => self.tuning.time_scale = if value != 0 { 10.0 } else { 1.0 },
+            CMD_REDUCED => self.tuning.reduced_motion = value != 0,
+            CMD_TRIGGER => self.set_trigger(if value != 0 {
+                ExpandTrigger::Click
+            } else {
+                ExpandTrigger::Hover
+            }),
+            CMD_QUIT => self.shutdown(),
+            // Tests and screenshots: show a control center page (0 main,
+            // 1 Wi-Fi, 2 Bluetooth) without the mouse.
+            6 => {
+                let page = match value {
+                    1 => Page::Wifi,
+                    2 => Page::Bluetooth,
+                    3 => Page::Notifications,
+                    4 => Page::Calendar,
+                    5 => Page::Sound,
+                    6 => Page::Battery,
+                    7 => Page::Output,
+                    8 => Page::Input,
+                    9 => Page::Apps,
+                    _ => Page::Main,
+                };
+                // As a click on that page's bar item would.
+                for m in &mut self.monitors {
+                    m.control_anchor = m.page_zone(page).map(|(l, r)| (l + r) * 0.5);
+                    if m.control.visible {
+                        m.place(Panel::Control);
+                    }
+                }
+                self.set_page(page);
+            }
+            // Test instances only: a right click at a content point (as
+            // command 7 takes it). It only opens or closes a row menu.
+            10 if self.test_instance => {
+                let (x, y) = ((value & 0xFFFF) as f32, ((value >> 16) & 0xFFFF) as f32);
+                self.right_click_at(x + CONTROL::RIGHT - CONTROL::OPEN_WIDTH, y + CONTROL::TOP);
+            }
+            // Test instances only: press the control at a point of the open
+            // page (x in the low word, y in the high word, DIPs from the
+            // drop-down's top left), with no pointer involved. Controls
+            // that would cut a connection, lock the PC, change the display
+            // or remove notifications are refused here whatever is asked.
+            7 if self.test_instance => {
+                let (x, y) = ((value & 0xFFFF) as f32, ((value >> 16) & 0xFFFF) as f32);
+                let hit = control_hit(
+                    self.page,
+                    x + CONTROL::RIGHT - CONTROL::OPEN_WIDTH,
+                    y + CONTROL::TOP,
+                );
+                match hit {
+                    None
+                    | Some(
+                        ControlHit::WifiToggle
+                        | ControlHit::BluetoothToggle
+                        | ControlHit::Switch
+                        | ControlHit::Lock
+                        | ControlHit::Snip
+                        | ControlHit::Dismiss(_)
+                        | ControlHit::Disconnect(_)
+                        | ControlHit::Menu(_)
+                        | ControlHit::Track(Slider::Brightness, _),
+                    ) => {}
+                    Some(ControlHit::Row(_))
+                        if matches!(self.page, Page::Wifi | Page::Notifications | Page::Apps) => {}
+                    Some(ControlHit::Track(slider, v)) => self.drag_to(slider, v),
+                    Some(ControlHit::Level(knob, v)) => {
+                        self.knob_to(knob, v);
+                        if let Some(system) = &self.system {
+                            system.refresh_mixer();
+                        }
+                    }
+                    Some(hit) => self.control_clicked(hit),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn update_clock(&mut self) {
+        let text = clock_text();
+        for m in &self.monitors {
+            diag("clock", m.scene.set_clock(&text));
+        }
+        // The calendar shows the time and today's date too.
+        if self.page == Page::Calendar {
+            self.push_controls();
+        }
+        // SAFETY: timer on our own window.
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_CLOCK, ms_to_next_minute(), None);
+        }
+    }
+
+    /// Draw every surface again, replacing the graphics device first if it
+    /// was lost.
+    fn redraw_all(&mut self) -> Result<()> {
+        let all = |ms: &[MonitorBar]| -> Result<()> {
+            for m in ms {
+                m.scene.redraw()?;
+                m.panel_scene.redraw()?;
+                m.control_scene.redraw()?;
+            }
+            Ok(())
+        };
+        match all(&self.monitors) {
+            Err(e) if island_render::gfx::is_device_lost(&e) => {
+                self.gfx.recreate_device()?;
+                all(&self.monitors)
+            }
+            other => other,
+        }
+    }
+
+    /// Throw the graphics device away and build a new one (lab button).
+    pub fn recover_device(&mut self) -> Result<()> {
+        self.gfx.recreate_device()?;
+        self.redraw_all()
+    }
+
+    /// Monitors were added, removed, moved, resized or rescaled.
+    fn sync_monitors(&mut self) {
+        let found = monitors();
+        let same = found.len() == self.monitors.len()
+            && found.iter().zip(&self.monitors).all(|(a, b)| *a == b.info);
+        if same {
+            for m in &mut self.monitors {
+                m.dock(true);
+            }
+            return;
+        }
+        // The set changed: rebuild. Scenes share the springs, so the new
+        // bars come up in the current state.
+        let view = self.interaction.view();
+        for m in &mut self.monitors {
+            m.destroy();
+        }
+        self.monitors.clear();
+        self.set_raw_input(false);
+        for info in found {
+            match MonitorBar::create(&self.parts(), info, view) {
+                Ok(m) => self.monitors.push(m),
+                Err(e) => eprintln!(
+                    "crest-island: bar for monitor at {},{}: {e}",
+                    info.rect.left, info.rect.top
+                ),
+            }
+        }
+        self.active = 0;
+        self.open_popups(view.panel);
+        self.push_all();
+    }
+
+    /// Explorer restarted and has forgotten our appbars: register again.
+    fn on_taskbar_created(&mut self) {
+        appbar::forget_all();
+        for m in &mut self.monitors {
+            m.registered = false;
+            m.dock(true);
+        }
+    }
+
+    fn on_appbar(&mut self, hwnd: HWND, code: u32, value: isize) {
+        let Some(m) = self.monitors.iter_mut().find(|m| m.bar == hwnd) else {
+            return;
+        };
+        match code {
+            ABN_POSCHANGED => m.dock(false),
+            ABN_FULLSCREENAPP => m.set_fullscreen(value != 0),
+            _ => {}
+        }
+    }
+
+    /// Release the reserved space, close every window and end the message loop.
+    fn shutdown(&mut self) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.set_raw_input(false);
+        for m in &mut self.monitors {
+            m.destroy();
+        }
+        appbar::remove_all();
+        // SAFETY: plain post to our own thread.
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
+extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            with_app(|app| match w.0 {
+                TIMER_DEADLINE => {
+                    let now = app.now();
+                    let out = app.interaction.handle(InteractionEvent::Tick, now);
+                    app.apply(out, now);
+                    app.reschedule(now);
+                }
+                TIMER_ANIM => app.on_anim_tick(),
+                TIMER_STRESS => app.on_stress_tick(),
+                TIMER_REPLAY => {
+                    // SAFETY: timer on our own window.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_REPLAY);
+                    }
+                    if let Some(to) = app.replay_to.take() {
+                        app.goto(to);
+                    }
+                }
+                TIMER_CLOCK => app.update_clock(),
+                TIMER_MEDIA => app.push_media(),
+                TIMER_POINTER => {
+                    // SAFETY: one-shot timer on our own window.
+                    unsafe {
+                        let _ = KillTimer(Some(app.hwnd), TIMER_POINTER);
+                    }
+                    app.pointer_update();
+                }
+                _ => {}
+            });
+            return LRESULT(0);
+        }
+        WM_INPUT => {
+            with_app(|app| {
+                app.pointer_update();
+                app.close_on_outside_click();
+                // SAFETY: timer on our own window; re-arming replaces it.
+                unsafe { SetTimer(Some(app.hwnd), TIMER_POINTER, POINTER_SETTLE_MS, None) };
+            });
+            // Fall through: DefWindowProc must see WM_INPUT to clean up.
+        }
+        WM_ISLAND_CMD => {
+            with_app(|app| app.on_cmd(w.0, l.0));
+            return LRESULT(0);
+        }
+        WM_ISLAND_SYSTEM => {
+            with_app(|app| app.on_system());
+            return LRESULT(0);
+        }
+        // Battery or power source changed.
+        // <https://learn.microsoft.com/windows/win32/power/pbt-apmpowerstatuschange>
+        WM_POWERBROADCAST => {
+            with_app(|app| {
+                if let Some(system) = &app.system {
+                    system.refresh_battery();
+                }
+            });
+        }
+        WM_ISLAND_REDRAW => {
+            with_app(|app| diag("redraw", app.redraw_all()));
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|app| app.sync_monitors());
+            return LRESULT(0);
+        }
+        WM_TIMECHANGE => {
+            with_app(|app| app.update_clock());
+            return LRESULT(0);
+        }
+        WM_CLOSE | WM_ENDSESSION => {
+            with_app(|app| app.shutdown());
+            return LRESULT(0);
+        }
+        _ => {
+            let created = TASKBAR_CREATED.load(Ordering::Relaxed);
+            if created != 0 && msg == created {
+                with_app(|app| app.on_taskbar_created());
+                return LRESULT(0);
+            }
+        }
+    }
+    // SAFETY: forwarding the unmodified message.
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+/// Messages shared by bar and panel windows. Returns `Some` when handled.
+fn pointer_messages(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    match msg {
+        // The wheel reaches the window under the pointer without focus
+        // (Windows' "scroll inactive windows when hovering over them").
+        WM_MOUSEWHEEL => {
+            let delta = ((w.0 >> 16) & 0xFFFF) as u16 as i16;
+            with_app(|app| app.on_wheel(i32::from(delta)));
+            Some(LRESULT(0))
+        }
+        // Never take focus on click.
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_MOUSEMOVE => {
+            with_app(|app| app.on_mouse_move(hwnd));
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| app.on_mouse_leave(hwnd));
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            with_app(|app| app.on_mouse_down(hwnd, l));
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            with_app(|app| app.on_mouse_up());
+            Some(LRESULT(0))
+        }
+        WM_RBUTTONUP => {
+            with_app(|app| app.on_right_click(hwnd));
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+extern "system" fn bar_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if let Some(r) = pointer_messages(hwnd, msg, w, l) {
+        return r;
+    }
+    match msg {
+        WM_APPBAR => {
+            with_app(|app| app.on_appbar(hwnd, w.0 as u32, l.0));
+            return LRESULT(0);
+        }
+        // Both are required of every appbar window.
+        WM_ACTIVATE => appbar::on_activate(hwnd, (w.0 & 0xFFFF) != 0),
+        WM_WINDOWPOSCHANGED => appbar::on_window_pos_changed(hwnd),
+        WM_DPICHANGED => {
+            with_app(|app| app.sync_monitors());
+            return LRESULT(0);
+        }
+        // "An application should always send ABM_REMOVE before destroying an
+        // appbar." This also covers a bar destroyed by something else.
+        WM_DESTROY => appbar::remove(hwnd),
+        _ => {}
+    }
+    // SAFETY: forwarding the unmodified message.
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if let Some(r) = pointer_messages(hwnd, msg, w, l) {
+        return r;
+    }
+    // SAFETY: forwarding the unmodified message.
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+fn register_class(hinstance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> {
+    let class = wide(name);
+    // SAFETY: standard window class registration; pointers outlive the call.
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: proc,
+            hInstance: hinstance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: pcwstr(&class),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(Error::from_thread());
+        }
+    }
+    Ok(())
+}
+
+pub fn run(opts: Options) -> Result<i32> {
+    let clock = Clock::start();
+    // `CREST_TRACE=1`: where the start-up time goes, on stderr.
+    let trace = std::env::var_os("CREST_TRACE").is_some();
+    let t0 = std::time::Instant::now();
+    let mark = move |what: &str| {
+        if trace {
+            eprintln!(
+                "trace {:6.1} ms  {what}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    };
+    mark("run");
+    // Whatever goes wrong, give the reserved strip of screen back.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        appbar::remove_all();
+        default_hook(info);
+    }));
+
+    // SAFETY: plain query for this module's handle.
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+    register_class(hinstance, CONTROL_CLASS, Some(control_proc))?;
+    register_class(hinstance, BAR_CLASS, Some(bar_proc))?;
+    register_class(hinstance, PANEL_CLASS, Some(panel_proc))?;
+    register_class(hinstance, CONTROLS_CLASS, Some(panel_proc))?;
+    let created = wide("TaskbarCreated");
+    // SAFETY: valid null-terminated string.
+    TASKBAR_CREATED.store(
+        unsafe { RegisterWindowMessageW(pcwstr(&created)) },
+        Ordering::Relaxed,
+    );
+
+    let class = wide(CONTROL_CLASS);
+    let title = wide(if opts.test_instance {
+        TEST_TITLE
+    } else {
+        TITLE
+    });
+    // A top-level window that is never shown: it still receives display,
+    // settings and Explorer-restart broadcasts.
+    // SAFETY: class registered above; pointers outlive the call.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            pcwstr(&class),
+            pcwstr(&title),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )?
+    };
+
+    let comp = Composition::new()?;
+    mark("compositor");
+    let gfx = Rc::new(Gfx::new(&comp.compositor, Theme::DARK.font_family)?);
+    mark("graphics devices");
+    let first_view = View::of(opts.base, opts.base);
+    let motion = Rc::new(Motion::new(&comp.compositor, target_view(first_view))?);
+    let raw_hwnd = hwnd.0 as isize;
+    gfx.on_device_replaced(move || {
+        // SAFETY: posting to a window handle is safe from any thread; if the
+        // window is gone the post simply fails.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw_hwnd as *mut _)),
+                WM_ISLAND_REDRAW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    })?;
+
+    let click_log = match &opts.click_log {
+        Some(p) => Some(
+            File::create(p)
+                .map_err(|e| Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?,
+        ),
+        None => None,
+    };
+    let mut app = Box::new(App {
+        hwnd,
+        hinstance,
+        comp,
+        gfx,
+        motion,
+        monitors: Vec::new(),
+        mirror: MorphMirror::at_rest(target_view(first_view)),
+        interaction: Interaction::new(opts.base, opts.trigger),
+        tuning: Tuning::default(),
+        clock,
+        inert: opts.inert,
+        tracking: None,
+        active: 0,
+        last_hit: Hit::Outside,
+        raw_input: false,
+        hot_button: None,
+        pressed_button: None,
+        system: None,
+        sys: SysState {
+            volume: None,
+            volume_seen: false,
+            battery: None,
+            radios: [RadioState::Unavailable; 2],
+            brightness: None,
+            media: None,
+            wifi_name: None,
+            networks: None,
+            devices: Vec::new(),
+            mic: None,
+            mixer: Mixer::default(),
+            apps: Vec::new(),
+            apps_armed: None,
+            apps_scroll: 0,
+            apps_menu_hot: None,
+            awake: false,
+            notices: None,
+            note: String::new(),
+        },
+        fixed: opts.fixed,
+        test_instance: opts.test_instance,
+        button_hot: false,
+        button_pressed: false,
+        dragging: None,
+        knob: None,
+        pressed_control: None,
+        bar_press: None,
+        hot_control: None,
+        cal_month: (2000, 1),
+        notice_scroll: 0,
+        page: Page::Main,
+        media_timer: false,
+        click_log,
+        anim_until: 0.0,
+        anim_timer: false,
+        shown_mode: opts.base,
+        prev_mode: opts.base,
+        replay_to: None,
+        transitions: 0,
+        frames: FrameMonitor::start(),
+        lab: None,
+        stress: None,
+        trigger: opts.trigger,
+        quitting: false,
+    });
+    for info in monitors() {
+        let bar = MonitorBar::create(&app.parts(), info, first_view)?;
+        mark("monitor bar created");
+        for note in bar.scene.notes() {
+            eprintln!("crest-island: {note}");
+        }
+        app.monitors.push(bar);
+    }
+    if app.monitors.is_empty() {
+        return Err(Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "no monitors found",
+        ));
+    }
+    app.update_clock();
+    mark("clock drawn");
+    // Start the integrations last: their first reports arrive as messages.
+    app.system = Some(System::start(std::sync::Arc::new(move || {
+        // SAFETY: posting to a window handle is safe from any thread; if the
+        // window is gone the post simply fails.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw_hwnd as *mut _)),
+                WM_ISLAND_SYSTEM,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    })));
+    mark("integrations started");
+    if opts.lab {
+        app.lab = Some(Lab::create(&app)?);
+    }
+    if let Some(seconds) = opts.stress_seconds {
+        app.set_stress(true);
+        if let Some(s) = &mut app.stress {
+            s.until = Some(clock.now() + seconds);
+            s.report = opts.report.clone();
+        }
+    }
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+    // SAFETY: standard message loop.
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if let Some(Some(lab_hwnd)) = with_app(|a| a.lab.as_ref().map(|l| l.hwnd)) {
+                if IsDialogMessageW(lab_hwnd, &msg).as_bool() {
+                    continue;
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    // Drop the app (and its composition objects) on this thread.
+    APP.with(|cell| cell.borrow_mut().take());
+    appbar::remove_all();
+    Ok(0)
+}
+
+/// Open a Windows settings page or system list. Runs on its own thread so
+/// the bar never waits for the shell.
+fn open_uri(uri: &'static str) {
+    open_target(uri.to_string());
+}
+
+/// Whether a notification's title is a file name ("photo.jpg").
+fn looks_like_file(title: &str) -> bool {
+    let name = title.trim();
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (1..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        }
+        None => false,
+    }
+}
+
+/// Go to what a notification is about. Windows has no API for acting on
+/// another app's notification, so: when its title names a file that is in the
+/// Downloads folder (or one folder down), show that file selected in
+/// Explorer; otherwise bring up the app it came from. Off the UI thread.
+fn open_notice(title: String, app_id: Option<String>) {
+    std::thread::spawn(move || {
+        let found = looks_like_file(&title)
+            .then(|| std::env::var_os("USERPROFILE"))
+            .flatten()
+            .and_then(|home| {
+                let downloads = PathBuf::from(home).join("Downloads");
+                let name = title.trim();
+                let direct = downloads.join(name);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                std::fs::read_dir(&downloads)
+                    .ok()?
+                    .flatten()
+                    .take(2000)
+                    .map(|e| e.path().join(name))
+                    .find(|p| p.is_file())
+            });
+        match (found, app_id) {
+            (Some(path), _) => {
+                // Explorer's own switch for "open the folder with this
+                // item selected".
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", path.display()))
+                    .spawn();
+            }
+            (None, Some(id)) => open_target(format!("shell:AppsFolder\\{id}")),
+            (None, None) => {}
+        }
+    });
+}
+
+/// Hand a URI or shell item to the shell, off the UI thread.
+fn open_target(target: String) {
+    std::thread::spawn(move || {
+        let (verb, target) = (wide("open"), wide(&target));
+        // SAFETY: both strings are null-terminated and outlive the call.
+        unsafe {
+            ShellExecuteW(
+                None,
+                pcwstr(&verb),
+                pcwstr(&target),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    });
+}
