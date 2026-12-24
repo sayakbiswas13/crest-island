@@ -9,11 +9,13 @@ param([string]$From = "", [switch]$Remove)
 # (CARGO_TARGET_DIR, or the short path a local .cargo\config.toml may set).
 if (-not $From) {
     $From = @(
+        # A downloaded release: the program sits beside this script.
+        "$PSScriptRoot\crest-island.exe",
         "$PSScriptRoot\..\target\release\crest-island.exe",
         "$env:CARGO_TARGET_DIR\release\crest-island.exe",
         "$env:USERPROFILE\.cargo-target\crest-island\release\crest-island.exe"
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $From -and -not $Remove) { throw "Build first: cargo build --release -p island-app (or pass -From <path to crest-island.exe>)" }
+    if (-not $From -and -not $Remove) { throw "crest-island.exe not found. Download a release, or build first: cargo build --release -p island-app (or pass -From <path to crest-island.exe>)" }
 }
 $dir = "$env:LOCALAPPDATA\Programs\CrestIsland"
 $exe = "$dir\crest-island.exe"
@@ -33,8 +35,23 @@ if ($Remove) {
 }
 if (-not (Test-Path $From)) { throw "build not found: $From" }
 New-Item -ItemType Directory -Force $dir | Out-Null
-Copy-Item $From $exe -Force
-& "$PSScriptRoot\register.ps1" -ExeDir $dir
+if ((Resolve-Path $From).Path -ne $exe) { Copy-Item $From $exe -Force }
+# The identity is registered from a copy kept with the program, so the
+# download folder can be deleted afterwards. The scripts stay there too:
+# uninstall later with  install.ps1 -Remove  from that folder.
+foreach ($f in 'AppxManifest.xml', 'register.ps1', 'install.ps1', 'Uninstall.cmd') {
+  if ((Test-Path "$PSScriptRoot\$f") -and "$PSScriptRoot\$f" -ne "$dir\$f") { Copy-Item "$PSScriptRoot\$f" "$dir\$f" -Force }
+}
+# Files from a downloaded zip carry Windows' "from the internet" mark.
+Get-ChildItem $dir -File | Unblock-File
+try {
+  & "$dir\register.ps1" -ExeDir $dir
+} catch {
+  # Not fatal: without the identity the bar still runs; the notification
+  # list then refreshes when the pointer comes onto the bar or it is opened.
+  "Note: the package identity was not registered ($($_.Exception.Message.Split([char]10)[0]))."
+  "      Turn on Developer Mode (Settings > System > For developers) and run this again for live notification updates."
+}
 & $exe --autostart on
 Start-Process $exe
 Start-Sleep -Milliseconds 1500

@@ -8,6 +8,40 @@ one click away.
 It is a normal desktop program: no injection into Explorer or any other process,
 no admin rights, no telemetry, no web view.
 
+![The bar](docs/bar.png)
+
+<p align="center">
+  <img src="docs/demo.gif" width="448" alt="Switching between the calendar, battery and sound drop-downs">
+</p>
+
+| Control center | Calendar |
+|---|---|
+| ![Control center](docs/control-center.png) | ![Calendar](docs/calendar.png) |
+| **Sound** | **Battery** |
+| ![Sound](docs/sound.png) | ![Battery](docs/battery.png) |
+
+<sub>Real captures of the running app. The network name and media title in the control center are covered.</sub>
+
+## Download and install
+
+1. Download `CrestIsland-<version>-win-x64.zip` from the
+   [latest release](https://github.com/sayakbiswas13/crest-island/releases/latest).
+2. Extract it anywhere and double-click **Install.cmd**.
+
+That is all: no admin rights, nothing to build. The bar appears at the top of
+every monitor and starts with Windows from then on. The extracted folder can be
+deleted afterwards.
+
+- **To remove it**, run `Uninstall.cmd` in `%LOCALAPPDATA%\Programs\CrestIsland`
+  (or the one in the extracted folder).
+- **To update**, download the newer zip and run its `Install.cmd`.
+- The program is not code-signed yet, so Windows SmartScreen or your browser may
+  warn about an unknown publisher when you download or run it.
+- For notifications to update the moment they arrive, switch on **Developer
+  Mode** (Settings > System > For developers) before installing. Without it
+  everything still works; the notification list then refreshes when the
+  pointer comes onto the bar or the page opens.
+
 > **Status: early, pre-release.** It is built and used daily on one PC
 > (Windows 11 build 26300, two monitors). Expect rough edges. See
 > [Known limits](#known-limits).
@@ -40,15 +74,10 @@ no admin rights, no telemetry, no web view.
 ## Requirements
 
 - Windows 11 (developed on build 26300; older Windows 11 builds are untested).
-- To build: Rust (stable, `x86_64-pc-windows-msvc`), Visual Studio Build Tools
-  with the C++ x64 tools, and a Windows 11 SDK.
-- To install with the scripts below: **Developer Mode** switched on in Windows
-  Settings (the app is registered as a loose, unsigned package so that Windows
-  will deliver notification change events to it).
+- To build it yourself: Rust (stable, `x86_64-pc-windows-msvc`), Visual Studio
+  Build Tools with the C++ x64 tools, and a Windows 11 SDK.
 
-There is no signed installer yet.
-
-## Build
+## Build from source
 
 ```powershell
 cargo build --release -p island-app
@@ -69,14 +98,16 @@ single process.
 Run this way it has no package identity, so the notification list refreshes
 only when the pointer comes onto the bar or the page opens.
 
-## Install
+## Install your own build
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\packaging\install.ps1
 ```
 
-This copies the release build to `%LOCALAPPDATA%\Programs\CrestIsland`,
-registers its package identity for your user, adds a start-at-sign-in entry
+This is what `Install.cmd` in a release runs. It copies the release build to `%LOCALAPPDATA%\Programs\CrestIsland`,
+registers its package identity for your user (a loose, unsigned registration,
+which Windows only allows with Developer Mode on; skipped with a note
+otherwise), adds a start-at-sign-in entry
 under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and starts it.
 Nothing needs admin rights.
 
