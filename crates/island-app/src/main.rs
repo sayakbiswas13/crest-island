@@ -214,6 +214,7 @@ fn system_probe(seconds: f64, scan_wifi: bool) -> i32 {
                     q.power_mode,
                     if q.energy_saver { "on" } else { "off" }
                 ),
+                Event::WifiScanning(on) => println!("{at:7.0} ms  WifiScanning: {on}"),
                 Event::QuickFailed(why) => println!("{at:7.0} ms  QuickFailed: {why}"),
                 Event::SoundFailed(why) => println!("{at:7.0} ms  SoundFailed: {why}"),
                 // Counts only: device and app names are the user's.

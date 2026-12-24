@@ -60,6 +60,9 @@ pub enum Event {
     WifiName(Option<String>),
     /// Networks in range, after [`System::scan_wifi`].
     Networks(Networks),
+    /// A fresh look for networks has started (true) or ended (false); the
+    /// list sent before it is what Windows already knew.
+    WifiScanning(bool),
     WifiFailed(&'static str),
     /// Paired Bluetooth devices, connected ones first.
     Devices(Vec<Device>),

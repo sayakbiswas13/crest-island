@@ -291,10 +291,12 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                     out.send(Event::Networks(known));
                     if !denied && w.scan() == ERROR_SUCCESS.0 {
                         scanning = Some(Instant::now());
+                        out.send(Event::WifiScanning(true));
                     }
                 }
                 Cmd::Scanned => {
                     if scanning.take().is_some() {
+                        out.send(Event::WifiScanning(false));
                         if let Some(w) = &wlan {
                             out.send(Event::Networks(w.list()));
                         }

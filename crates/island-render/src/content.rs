@@ -165,6 +165,8 @@ pub struct ControlView {
     /// track or play state).
     pub media: Option<MediaView>,
     pub networks: NetworkList,
+    /// A fresh look for networks is still running.
+    pub wifi_searching: bool,
     pub devices: Vec<DeviceRow>,
     /// Microphone: `Some(muted)`, `None` without one.
     pub mic: Option<bool>,

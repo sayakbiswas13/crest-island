@@ -288,6 +288,8 @@ struct SysState {
     awake: bool,
     /// Hotspot and energy saver; `None` until first read.
     quick: Option<QuickState>,
+    /// A fresh look for Wi-Fi networks is running.
+    wifi_scanning: bool,
     /// Battery page: the power button waiting for its second click.
     power_armed: Option<usize>,
     /// `None` until first read. Held in memory only, never written anywhere.
@@ -1311,6 +1313,7 @@ impl App {
                 ..m
             }),
             networks,
+            wifi_searching: self.sys.wifi_scanning,
             devices: self
                 .sys
                 .devices
@@ -1951,6 +1954,10 @@ impl App {
                 }
                 Event::Networks(list) => {
                     self.sys.networks = Some(list);
+                    controls = true;
+                }
+                Event::WifiScanning(on) => {
+                    self.sys.wifi_scanning = on;
                     controls = true;
                 }
                 Event::WifiFailed(why) => {
@@ -3009,6 +3016,7 @@ pub fn run(opts: Options) -> Result<i32> {
             awake: false,
             quick: None,
             power_armed: None,
+            wifi_scanning: false,
             notices: None,
             note: String::new(),
         },

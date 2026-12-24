@@ -1419,6 +1419,13 @@ fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
             }
             NetworkList::Rows(rows) if rows.is_empty() => message("No networks found")?,
             NetworkList::Rows(rows) => {
+                // The first rows are what Windows already knew: say so
+                // while the fresh look is still running.
+                if s.wifi_searching && rows.len() < MAX_ROWS {
+                    let y = HEADER_H + ROW_H * rows.len() as f32 + 10.0;
+                    let text = "Looking for more networks\u{2026}";
+                    p.text(text, PAD + 12.0, y, SMALL, 260.0, t.text_dim)?;
+                }
                 for (i, n) in rows.iter().take(MAX_ROWS).enumerate() {
                     let cy = HEADER_H + ROW_H * (i as f32 + 0.5);
                     if n.connected {
@@ -1933,6 +1940,7 @@ impl ControlScene {
             let state = before.wifi != view.wifi
                 || before.bluetooth != view.bluetooth
                 || before.networks != view.networks
+                || before.wifi_searching != view.wifi_searching
                 || before.devices != view.devices
                 || before.notices != view.notices
                 || before.apps != view.apps
