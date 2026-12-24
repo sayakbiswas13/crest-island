@@ -1,4 +1,24 @@
-# Crest Island
+<p align="center">
+  <img src="docs/banner.png" alt="Crest Island: a top bar for Windows 11">
+</p>
+
+<h1 align="center">Crest Island</h1>
+
+<p align="center">
+  <a href="https://github.com/sayakbiswas13/crest-island/releases/latest"><img src="https://img.shields.io/github/v/release/sayakbiswas13/crest-island?color=63e6be&label=release" alt="Latest release"></a>
+  <a href="https://github.com/sayakbiswas13/crest-island/releases"><img src="https://img.shields.io/github/downloads/sayakbiswas13/crest-island/total?color=63e6be" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-63e6be" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Windows-11-2b6cb0" alt="Windows 11">
+  <img src="https://img.shields.io/badge/built%20with-Rust-b7410e" alt="Built with Rust">
+</p>
+
+<p align="center">
+  <a href="https://github.com/sayakbiswas13/crest-island/releases/latest"><b>Download</b></a> ·
+  <a href="#what-it-does">Features</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a> ·
+  <a href="https://github.com/sayakbiswas13/crest-island/issues">Report a problem</a>
+</p>
 
 A top bar for Windows 11, written in Rust. It docks across the top edge of every
 monitor, reserves its strip of screen like the taskbar does, and puts status
@@ -8,17 +28,17 @@ one click away.
 It is a normal desktop program: no injection into Explorer or any other process,
 no admin rights, no telemetry, no web view.
 
-![The bar](docs/bar.png)
-
 <p align="center">
   <img src="docs/demo.gif" width="448" alt="Switching between the calendar, battery and sound drop-downs">
 </p>
 
-| Control center | Calendar |
-|---|---|
-| ![Control center](docs/control-center.png) | ![Calendar](docs/calendar.png) |
-| **Sound** | **Battery** |
-| ![Sound](docs/sound.png) | ![Battery](docs/battery.png) |
+<table>
+  <tr>
+    <td><img src="docs/card-control.png" alt="Control center"></td>
+    <td><img src="docs/card-calendar.png" alt="Calendar"></td>
+    <td><img src="docs/card-sound.png" alt="Sound mixer"></td>
+  </tr>
+</table>
 
 <sub>Real captures of the running app. The network name and media title in the control center are covered.</sub>
 
