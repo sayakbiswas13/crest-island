@@ -3,6 +3,6 @@
      three attributes must match that file's Identity and Application.
      https://learn.microsoft.com/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.1.0.0" name="CrestIsland"/>
+  <assemblyIdentity version="0.2.0.0" name="CrestIsland"/>
   <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="CN=CrestIsland" packageName="CrestIsland" applicationId="CrestIsland" />
 </assembly>

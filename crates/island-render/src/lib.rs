@@ -32,8 +32,8 @@ pub use content::{
     CalendarView, ControlView, DeviceRow, IconImage, MediaView, NetworkList, NetworkRow,
     NoticeList, NoticeRow, Toggle,
 };
-pub use control::{app_menu_hit, APP_MENU};
-pub use control::{ControlHit, ControlScene, Knob, Page, Slider};
+pub use control::{app_menu_hit, APP_MENU, POWER_ACTIONS, POWER_MODES};
+pub use control::{ControlHit, ControlScene, Knob, Page, Quick, QuickView, Slider};
 pub use gfx::Gfx;
 pub use host::Composition;
 pub use motion::Motion;

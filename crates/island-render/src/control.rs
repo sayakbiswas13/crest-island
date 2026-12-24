@@ -3,7 +3,9 @@
 //! a window that never resizes.
 //!
 //! Main page: Wi-Fi and Bluetooth tiles (the round icon switches the radio,
-//! the name opens its list), a media tile, and Display and Sound sliders.
+//! the name opens its list), a media tile, a grid of quick settings, and
+//! Display and Sound sliders. A quick setting that Windows gives apps no way
+//! to switch opens Windows' own page for it.
 //! The Wi-Fi and Bluetooth pages replace it with a list.
 //!
 //! ```text
@@ -29,6 +31,7 @@ use windows::UI::Composition::{
 use windows_numerics::Vector3;
 
 use crate::anim::{h, tween_scalar, tween_vec2, tween_vec3, tween_vec3_curve, uniform_scale};
+pub use crate::content::QuickView;
 use crate::content::{glyph, ControlView, IconImage, NetworkList, NoticeList, Toggle};
 use crate::gfx::{Gfx, Painter, Seg, TextStyle};
 use crate::motion::Motion;
@@ -41,25 +44,22 @@ const GAP: f32 = 12.0;
 const COL: f32 = (K::OPEN_WIDTH - PAD * 2.0 - GAP) * 0.5;
 const RIGHT_X: f32 = PAD + COL + GAP;
 const TILE_H: f32 = 64.0;
-const ROW_Y: [f32; 4] = [
-    PAD,
-    PAD + (TILE_H + GAP),
-    PAD + (TILE_H + GAP) * 2.0,
-    PAD + (TILE_H + GAP) * 3.0,
-];
+const ROW_Y: [f32; 2] = [PAD, PAD + (TILE_H + GAP)];
+/// The round quick settings: six across, under the pill tiles.
+const GRID_Y: f32 = PAD + (TILE_H + GAP) * 4.0;
+const ROUND: f32 = 46.0;
+const ROUND_GAP: f32 = 10.0;
+const ROUND_PITCH: f32 = (K::OPEN_WIDTH - PAD * 2.0 - ROUND) / 5.0;
+const GRID_H: f32 = ROUND * 2.0 + ROUND_GAP;
 /// Left part of a radio tile that switches it; the rest opens its list.
 const ICON_ZONE: f32 = 60.0;
 const MEDIA_H: f32 = TILE_H * 2.0 + GAP;
 const MEDIA_BUTTON_Y: f32 = 114.0;
 const MEDIA_BUTTON_DX: f32 = 44.0;
 const MEDIA_BUTTON: f32 = 36.0;
-const ROUND_X: [f32; 2] = [RIGHT_X, RIGHT_X + COL - TILE_H];
 const CARD_W: f32 = K::OPEN_WIDTH - PAD * 2.0;
 const CARD_H: f32 = 62.0;
-const CARD_Y: [f32; 2] = [
-    PAD + (TILE_H + GAP) * 4.0,
-    PAD + (TILE_H + GAP) * 4.0 + CARD_H + GAP,
-];
+const CARD_Y: [f32; 2] = [GRID_Y + GRID_H + GAP, GRID_Y + GRID_H + GAP + CARD_H + GAP];
 const TRACK_X: f32 = PAD + 44.0;
 const TRACK_W: f32 = CARD_W - 88.0;
 const TRACK_DY: f32 = 38.0;
@@ -68,13 +68,13 @@ const TRACK_H: f32 = 6.0;
 const HEADER_H: f32 = 56.0;
 const ROW_H: f32 = 36.0;
 /// Rows that fit between the header and the footer.
-pub const MAX_ROWS: usize = 10;
+pub const MAX_ROWS: usize = 13;
 const NOTICE_H: f32 = 72.0;
 const NOTICE_ICON: f32 = 36.0;
 /// The "Clear all" pill: x, y, width, height.
 const CLEAR: (f32, f32, f32, f32) = (K::OPEN_WIDTH - 20.0 - 78.0, 14.0, 78.0, 28.0);
 /// Notifications that fit.
-pub const MAX_NOTICES: usize = 5;
+pub const MAX_NOTICES: usize = 6;
 const FOOTER_Y: f32 = HEADER_H + ROW_H * MAX_ROWS as f32;
 const FOOTER_H: f32 = 40.0;
 /// The "Disconnect" pill on the connected network: (left, width, height).
@@ -91,7 +91,7 @@ const APPS_CAP_Y: f32 = 186.0;
 const APP_Y0: f32 = 208.0;
 const APP_H: f32 = 40.0;
 /// App rows that fit.
-pub const MAX_APPS: usize = 5;
+pub const MAX_APPS: usize = 7;
 const APP_NAME_W: f32 = 128.0;
 const APP_TRACK_X: f32 = PAD + 140.0;
 const APP_TRACK_W: f32 = 148.0;
@@ -99,6 +99,21 @@ const APP_TRACK_W: f32 = 148.0;
 const KNOB_ICON: (f32, f32) = (PAD, 38.0);
 const _: () = assert!(APP_Y0 + APP_H * MAX_APPS as f32 <= FOOTER_Y);
 const BATTERY_BAR_Y: f32 = 142.0;
+// Battery page: power mode, two rows, and the power buttons.
+const MODE_CAP_Y: f32 = 178.0;
+const MODE_Y: f32 = 202.0;
+const SEG_H: f32 = 38.0;
+const SEG_GAP: f32 = 6.0;
+const SEG_W: f32 = (K::OPEN_WIDTH - PAD * 2.0 - SEG_GAP * 2.0) / 3.0;
+const BATTERY_ROW_Y: [f32; 2] = [262.0, 314.0];
+const BATTERY_ROW_H: f32 = 44.0;
+const POWER_CAP_Y: f32 = 382.0;
+const POWER_Y: f32 = 406.0;
+pub const POWER_MODES: [&str; 3] = ["Efficiency", "Balanced", "Performance"];
+pub const POWER_ACTIONS: [&str; 3] = ["Sleep", "Restart", "Shut down"];
+const _: () = assert!(POWER_Y + SEG_H + 8.0 <= FOOTER_Y);
+/// The name shown over a round tile under the pointer.
+const TIP: (f32, f32) = (132.0, 24.0);
 // Calendar page.
 const CAL_TOP_H: f32 = 84.0;
 const CAL_MONTH_Y: f32 = 92.0;
@@ -107,7 +122,7 @@ const CAL_NAV_X: [f32; 2] = [K::OPEN_WIDTH - PAD - 70.0, K::OPEN_WIDTH - PAD - 3
 const CAL_NAMES_Y: f32 = 134.0;
 const CAL_GRID_Y: f32 = 156.0;
 const CAL_CELL_W: f32 = (K::OPEN_WIDTH - PAD * 2.0) / 7.0;
-const CAL_CELL_H: f32 = 42.0;
+const CAL_CELL_H: f32 = 56.0;
 const SWITCH_W: f32 = 40.0;
 const SWITCH_X: f32 = K::OPEN_WIDTH - PAD - 6.0 - SWITCH_W;
 
@@ -116,24 +131,103 @@ const _: () = assert!(FOOTER_Y + FOOTER_H <= K::OPEN_HEIGHT);
 const _: () = assert!(CAL_GRID_Y + CAL_CELL_H * 6.0 <= FOOTER_Y);
 const _: () = assert!(HEADER_H + NOTICE_H * MAX_NOTICES as f32 <= FOOTER_Y);
 
-/// The tiles and round buttons of the main page, in press-feedback order.
+/// The tiles of the main page, in press-feedback order: the two radio
+/// tiles, the other pill tiles, then the round ones.
 const WIFI: usize = 0;
 const BLUETOOTH: usize = 1;
-const MIC: usize = 2;
-const AWAKE: usize = 3;
-const LOCK: usize = 4;
-const SNIP: usize = 5;
-const SETTINGS: usize = 6;
-/// (x, y, width) of each; all are `TILE_H` tall.
-const SLOTS: [(f32, f32, f32); 7] = [
-    (PAD, ROW_Y[0], COL),
-    (PAD, ROW_Y[1], COL),
-    (PAD, ROW_Y[2], COL),
-    (PAD, ROW_Y[3], COL),
-    (RIGHT_X, ROW_Y[3], COL),
-    (ROUND_X[0], ROW_Y[2], TILE_H),
-    (ROUND_X[1], ROW_Y[2], TILE_H),
+const TILES: usize = 2 + PILLS.len() + ROUNDS.len();
+
+/// A quick setting in the grid that is not one of the older controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quick {
+    Airplane,
+    Hotspot,
+    Saver,
+    NightLight,
+    Nearby,
+    Project,
+    Cast,
+    Access,
+    Captions,
+    Focus,
+    Display,
+}
+
+/// The settings that have a state of their own get a pill, like the radios:
+/// left and right of rows three and four.
+const PILLS: [ControlHit; 4] = [
+    ControlHit::Quick(Quick::Hotspot),
+    ControlHit::Mic,
+    ControlHit::Awake,
+    ControlHit::Quick(Quick::Saver),
 ];
+
+/// The round ones, row by row.
+const ROUNDS: [ControlHit; 12] = [
+    ControlHit::Quick(Quick::Airplane),
+    ControlHit::Quick(Quick::NightLight),
+    ControlHit::Quick(Quick::Focus),
+    ControlHit::Quick(Quick::Nearby),
+    ControlHit::Quick(Quick::Project),
+    ControlHit::Quick(Quick::Cast),
+    ControlHit::Quick(Quick::Access),
+    ControlHit::Quick(Quick::Captions),
+    ControlHit::Quick(Quick::Display),
+    ControlHit::Snip,
+    ControlHit::Lock,
+    ControlHit::Settings,
+];
+
+/// What a round tile is called, for the name shown while it is hovered.
+fn round_name(hit: ControlHit) -> Option<&'static str> {
+    Some(match hit {
+        ControlHit::Snip => "Screen snip",
+        ControlHit::Lock => "Lock",
+        ControlHit::Settings => "Settings",
+        ControlHit::Quick(q) => match q {
+            Quick::Airplane => "Airplane mode",
+            Quick::NightLight => "Night light",
+            Quick::Focus => "Focus",
+            Quick::Nearby => "Nearby sharing",
+            Quick::Project => "Project",
+            Quick::Cast => "Cast",
+            Quick::Access => "Accessibility",
+            Quick::Captions => "Live captions",
+            Quick::Display => "Display settings",
+            Quick::Hotspot | Quick::Saver => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// The control a tile stands for (not the radio tiles, which have two).
+fn tile_hit(i: usize) -> ControlHit {
+    if i < 2 + PILLS.len() {
+        PILLS[i - 2]
+    } else {
+        ROUNDS[i - 2 - PILLS.len()]
+    }
+}
+
+/// (x, y, width, height) of a tile.
+fn slot(i: usize) -> (f32, f32, f32, f32) {
+    if i < 2 {
+        return (PAD, ROW_Y[i], COL, TILE_H);
+    }
+    if i < 2 + PILLS.len() {
+        let k = i - 2;
+        let x = if k.is_multiple_of(2) { PAD } else { RIGHT_X };
+        let y = PAD + (TILE_H + GAP) * (2 + k / 2) as f32;
+        return (x, y, COL, TILE_H);
+    }
+    let k = i - 2 - PILLS.len();
+    (
+        PAD + (k % 6) as f32 * ROUND_PITCH,
+        GRID_Y + (k / 6) as f32 * (ROUND + ROUND_GAP),
+        ROUND,
+        ROUND,
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slider {
@@ -176,6 +270,12 @@ pub enum ControlHit {
     Snip,
     /// Open Windows Settings.
     Settings,
+    /// One of the other quick settings.
+    Quick(Quick),
+    /// Battery page: a power mode (index into [`POWER_MODES`]).
+    PowerMode(usize),
+    /// Battery page: sleep, restart or shut down ([`POWER_ACTIONS`]).
+    Power(usize),
     /// The speaker icon: mute / unmute.
     Mute,
     /// A slider, with the value (0..=1) at that point.
@@ -214,16 +314,15 @@ const FULL_RADIUS: f32 = K::RADIUS + K::MARGIN;
 impl ControlHit {
     /// The tile to press down for this hit, if it is one.
     pub fn tile(self) -> Option<usize> {
-        Some(match self {
-            Self::WifiToggle | Self::WifiList => WIFI,
-            Self::BluetoothToggle | Self::BluetoothList => BLUETOOTH,
-            Self::Mic => MIC,
-            Self::Awake => AWAKE,
-            Self::Lock => LOCK,
-            Self::Snip => SNIP,
-            Self::Settings => SETTINGS,
-            _ => return None,
-        })
+        match self {
+            Self::WifiToggle | Self::WifiList => Some(WIFI),
+            Self::BluetoothToggle | Self::BluetoothList => Some(BLUETOOTH),
+            other => PILLS
+                .iter()
+                .chain(ROUNDS.iter())
+                .position(|g| *g == other)
+                .map(|i| i + 2),
+        }
     }
 }
 
@@ -307,6 +406,22 @@ pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
         if within(0.0, FOOTER_Y, K::OPEN_WIDTH, FOOTER_H) {
             return Some(ControlHit::Footer);
         }
+        if page == Page::Battery {
+            for i in 0..3 {
+                let x0 = PAD + i as f32 * (SEG_W + SEG_GAP);
+                if within(x0, MODE_Y, SEG_W, SEG_H) {
+                    return Some(ControlHit::PowerMode(i));
+                }
+                if within(x0, POWER_Y, SEG_W, SEG_H) {
+                    return Some(ControlHit::Power(i));
+                }
+            }
+            for (i, y0) in BATTERY_ROW_Y.into_iter().enumerate() {
+                if within(PAD, y0, K::OPEN_WIDTH - PAD * 2.0, BATTERY_ROW_H) {
+                    return Some(ControlHit::Row(i));
+                }
+            }
+        }
         if page == Page::Sound {
             if within(TRACK_X - 6.0, SOUND_TRACK_Y - 16.0, TRACK_W + 18.0, 32.0) {
                 return Some(ControlHit::Track(Slider::Volume, slider_value(x)));
@@ -376,19 +491,16 @@ pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
             ControlHit::Row(row)
         });
     }
-    for (i, (l, t, w)) in SLOTS.into_iter().enumerate() {
-        if within(l, t, w, TILE_H) {
+    for i in 0..TILES {
+        let (l, t, w, h) = slot(i);
+        if within(l, t, w, h) {
             let icon = cx < l + ICON_ZONE;
             return Some(match (i, icon) {
                 (WIFI, true) => ControlHit::WifiToggle,
                 (WIFI, false) => ControlHit::WifiList,
                 (BLUETOOTH, true) => ControlHit::BluetoothToggle,
                 (BLUETOOTH, false) => ControlHit::BluetoothList,
-                (MIC, _) => ControlHit::Mic,
-                (AWAKE, _) => ControlHit::Awake,
-                (LOCK, _) => ControlHit::Lock,
-                (SNIP, _) => ControlHit::Snip,
-                _ => ControlHit::Settings,
+                _ => tile_hit(i),
             });
         }
     }
@@ -422,8 +534,9 @@ pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
 pub fn hover_rect(page: Page, hit: ControlHit, rows: usize) -> Option<(f32, f32, f32, f32, f32)> {
     let wide = K::OPEN_WIDTH - PAD * 2.0;
     if let (Page::Main, Some(i)) = (page, hit.tile()) {
-        let (x, y, w) = SLOTS[i];
-        return Some((x, y, w, TILE_H, TILE_H * 0.5));
+        let (x, y, w, h) = slot(i);
+        let r = h * 0.5;
+        return Some((x, y, w, h, r));
     }
     Some(match (page, hit) {
         (Page::Main, ControlHit::Media(i)) => (
@@ -471,6 +584,23 @@ pub fn hover_rect(page: Page, hit: ControlHit, rows: usize) -> Option<(f32, f32,
             (PAD, FOOTER_Y + 5.0, wide, 30.0, 10.0)
         }
         (Page::Sound | Page::Battery, ControlHit::Back) => (10.0, 12.0, 32.0, 32.0, 10.0),
+        (Page::Battery, ControlHit::PowerMode(i)) => (
+            PAD + i as f32 * (SEG_W + SEG_GAP),
+            MODE_Y,
+            SEG_W,
+            SEG_H,
+            SEG_H * 0.5,
+        ),
+        (Page::Battery, ControlHit::Power(i)) => (
+            PAD + i as f32 * (SEG_W + SEG_GAP),
+            POWER_Y,
+            SEG_W,
+            SEG_H,
+            SEG_H * 0.5,
+        ),
+        (Page::Battery, ControlHit::Row(i)) if i < 2 => {
+            (PAD, BATTERY_ROW_Y[i], wide, BATTERY_ROW_H, 14.0)
+        }
         (Page::Sound | Page::Battery, _) => return None,
         (_, ControlHit::Back) => (10.0, 12.0, 32.0, 32.0, 10.0),
         (Page::Notifications, ControlHit::Switch) if rows > 0 => {
@@ -595,6 +725,59 @@ fn tile(p: &Painter, icon: char, label: &str, line: &str, state: Toggle, t: Them
     }
     p.text(label, 62.0, 14.0, NAME, wide, ink)?;
     p.text(line, 62.0, 33.0, SMALL, wide, t.text_dim)
+}
+
+/// A quick setting with a state of its own: a pill like the radio tiles.
+/// One with nothing to show is a round tile with its icon. (The user asked
+/// for round tiles without labels, and bigger ones for what matters.)
+fn cell(p: &Painter, hit: ControlHit, s: &ControlView, t: Theme) -> Result<()> {
+    let on_off = |on: bool| if on { Toggle::On } else { Toggle::Off };
+    let word = |on: bool| if on { "On" } else { "Off" };
+    let icon = match hit {
+        ControlHit::Mic => {
+            let (state, line) = match s.mic {
+                Some(false) => (Toggle::On, "On"),
+                Some(true) => (Toggle::Off, "Muted"),
+                None => (Toggle::Unavailable, "Not found"),
+            };
+            return tile(p, glyph::MIC, "Microphone", line, state, t);
+        }
+        ControlHit::Awake => {
+            let on = s.awake;
+            return tile(p, glyph::AWAKE, "Keep awake", word(on), on_off(on), t);
+        }
+        ControlHit::Quick(Quick::Hotspot) => {
+            let line = match s.quick.hotspot {
+                Toggle::On => "On",
+                Toggle::Off => "Off",
+                Toggle::Unavailable => "Not available",
+            };
+            return tile(p, glyph::HOTSPOT, "Hotspot", line, s.quick.hotspot, t);
+        }
+        ControlHit::Quick(Quick::Saver) => {
+            let on = s.quick.saver;
+            return tile(p, glyph::SAVER, "Energy saver", word(on), on_off(on), t);
+        }
+        ControlHit::Snip => glyph::SNIP,
+        ControlHit::Lock => glyph::LOCK,
+        ControlHit::Settings => glyph::SETTINGS,
+        ControlHit::Quick(q) => match q {
+            Quick::Airplane => glyph::AIRPLANE,
+            Quick::NightLight => glyph::NIGHT,
+            Quick::Nearby => glyph::NEARBY,
+            Quick::Project => glyph::PROJECT,
+            Quick::Cast => glyph::CAST,
+            Quick::Access => glyph::ACCESS,
+            Quick::Captions => glyph::CAPTIONS,
+            Quick::Focus => glyph::FOCUS,
+            Quick::Display | Quick::Hotspot | Quick::Saver => glyph::DISPLAY,
+        },
+        _ => return Ok(()),
+    };
+    let r = ROUND * 0.5;
+    p.fill_circle(r, r, r, t.text.with_alpha(0.075));
+    p.stroke_circle(r, r, r - 0.5, 1.0, t.text.with_alpha(0.07));
+    p.icon(icon, r, r, 19.0, t.text)
 }
 
 fn draw_calendar(p: &Painter, s: &ControlView, t: Theme) -> Result<()> {
@@ -828,6 +1011,76 @@ fn draw_reading(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()
         let fill = (w * f32::from(pc.min(100)) / 100.0).max(h);
         p.fill_round_rect(x, y, fill, h, 7.0, if charging { t.accent } else { t.text });
     }
+    if let (Some(left), false) = (s.battery_left, on_ac) {
+        let (hours, minutes) = (left / 3600, left / 60 % 60);
+        let text = if hours > 0 {
+            format!("About {hours} h {minutes} min left")
+        } else {
+            format!("About {minutes} min left")
+        };
+        let (tw, _) = p.measure(&text, SMALL)?;
+        p.text(
+            &text,
+            PAD + wide - 8.0 - tw,
+            BIG_Y + 2.0,
+            SMALL,
+            wide,
+            t.text_dim,
+        )?;
+    }
+    // A row of three pills; `lit` is filled, `hot` is the one armed in red.
+    let pills = |y: f32, names: [&str; 3], lit: Option<usize>, hot: Option<usize>| -> Result<()> {
+        for (i, name) in names.into_iter().enumerate() {
+            let x = PAD + i as f32 * (SEG_W + SEG_GAP);
+            let (name, fill, ink) = if hot == Some(i) {
+                ("Confirm", crate::theme::Rgba::rgb(0xE5484D), t.text)
+            } else if lit == Some(i) {
+                (name, t.text.with_alpha(0.94), t.surface)
+            } else {
+                (name, t.text.with_alpha(0.075), t.text)
+            };
+            p.fill_round_rect(x, y, SEG_W, SEG_H, SEG_H * 0.5, fill);
+            let (tw, th) = p.measure(name, NAME)?;
+            p.text(
+                name,
+                x + (SEG_W - tw) * 0.5,
+                y + (SEG_H - th) * 0.5,
+                NAME,
+                SEG_W,
+                ink,
+            )?;
+        }
+        Ok(())
+    };
+    // Power mode: only when Windows lets it be read.
+    if s.quick.power_mode.is_some() {
+        p.text("Power mode", PAD + 6.0, MODE_CAP_Y, SMALL, wide, t.text_dim)?;
+        pills(MODE_Y, POWER_MODES, s.quick.power_mode, None)?;
+    }
+    let saver = if s.quick.saver { "On" } else { "Off" };
+    for (i, (name, value)) in [("Energy saver", saver), ("Battery usage", "")]
+        .into_iter()
+        .enumerate()
+    {
+        let y = BATTERY_ROW_Y[i];
+        p.fill_round_rect(PAD, y, wide, BATTERY_ROW_H, 14.0, t.text.with_alpha(0.055));
+        let (_, th) = p.measure(name, ROW)?;
+        let ty = y + (BATTERY_ROW_H - th) * 0.5;
+        p.text(name, PAD + 14.0, ty, ROW, 200.0, t.text)?;
+        let (vw, _) = p.measure(value, ROW)?;
+        p.text(value, PAD + wide - 30.0 - vw, ty, ROW, 120.0, t.text_dim)?;
+        // Opens Windows' own page.
+        p.text(
+            "\u{203A}",
+            PAD + wide - 20.0,
+            ty - 1.0,
+            ROW,
+            20.0,
+            t.text_dim,
+        )?;
+    }
+    p.text("Power", PAD + 6.0, POWER_CAP_Y, SMALL, wide, t.text_dim)?;
+    pills(POWER_Y, POWER_ACTIONS, None, s.power_armed)?;
     footer("Power settings\u{2026}")
 }
 
@@ -1276,6 +1529,10 @@ pub struct ControlScene {
     hovered: Option<ControlHit>,
     /// The highlight is showing somewhere (so the next move glides).
     hover_lit: bool,
+    /// The name of the round tile under the pointer, shown just above it.
+    tip: ContainerVisual,
+    tip_text: Rc<Cell<&'static str>>,
+    tip_layer: usize,
 }
 
 impl ControlScene {
@@ -1335,7 +1592,11 @@ impl ControlScene {
         lit.SetFillBrush(&c.CreateColorBrushWithColor(color(t.text.with_alpha(0.07)))?)?;
         hover.Shapes()?.Append(&lit)?;
         content.visual.Children()?.InsertAtBottom(&hover)?;
+        let tip = c.CreateContainerVisual()?;
         let mut scene = Self {
+            tip,
+            tip_text: Rc::new(Cell::new("")),
+            tip_layer: 0,
             hover,
             hover_shape,
             hovered: None,
@@ -1456,16 +1717,16 @@ impl ControlScene {
         let a = self.main.clone();
 
         // --- tiles and round buttons
-        for (i, (x, y, w)) in SLOTS.into_iter().enumerate() {
+        for i in 0..TILES {
+            let (x, y, w, tall) = slot(i);
             let holder = self.c.CreateContainerVisual()?;
-            holder.SetSize(v2(w, TILE_H))?;
+            holder.SetSize(v2(w, tall))?;
             holder.SetOffset(v3(x, y))?;
-            holder.SetCenterPoint(v3(w * 0.5, TILE_H * 0.5))?;
+            holder.SetCenterPoint(v3(w * 0.5, tall * 0.5))?;
             a.Children()?.InsertAtTop(&holder)?;
             let state = self.state.clone();
-            let layer = self.layers.add(&holder, 0.0, 0.0, w, TILE_H, move |p| {
+            let layer = self.layers.add(&holder, 0.0, 0.0, w, tall, move |p| {
                 let s = state.borrow();
-                let on_off = |on: bool| if on { Toggle::On } else { Toggle::Off };
                 match i {
                     WIFI => tile(p, glyph::WIFI, "Wi-Fi", &s.wifi_line, s.wifi, t),
                     BLUETOOTH => tile(
@@ -1476,28 +1737,7 @@ impl ControlScene {
                         s.bluetooth,
                         t,
                     ),
-                    MIC => {
-                        let (state, line) = match s.mic {
-                            Some(false) => (Toggle::On, "On"),
-                            Some(true) => (Toggle::Off, "Muted"),
-                            None => (Toggle::Unavailable, "Not found"),
-                        };
-                        tile(p, glyph::MIC, "Microphone", line, state, t)
-                    }
-                    AWAKE => {
-                        let line = if s.awake { "On" } else { "Off" };
-                        tile(p, glyph::AWAKE, "Keep Awake", line, on_off(s.awake), t)
-                    }
-                    LOCK => tile(p, glyph::LOCK, "Lock", "", Toggle::Off, t),
-                    _ => {
-                        plate(p, TILE_H, TILE_H, TILE_H * 0.5, t);
-                        let icon = if i == SNIP {
-                            glyph::SNIP
-                        } else {
-                            glyph::SETTINGS
-                        };
-                        p.icon(icon, TILE_H * 0.5, TILE_H * 0.5, 20.0, t.text)
-                    }
+                    _ => cell(p, tile_hit(i), &s, t),
                 }
             })?;
             self.tiles.push((holder, layer));
@@ -1605,6 +1845,28 @@ impl ControlScene {
             track.Children()?.InsertAtTop(&fill)?;
             self.sliders.push(SliderVisuals { fill, value: 0.0 });
         }
+
+        // --- the name of a round tile, shown over it while it is hovered
+        self.tip.SetSize(v2(TIP.0, TIP.1))?;
+        self.tip.SetOpacity(0.0)?;
+        a.Children()?.InsertAtTop(&self.tip)?;
+        let name = self.tip_text.clone();
+        let holder = self.tip.clone();
+        self.tip_layer = self.layers.add(&holder, 0.0, 0.0, TIP.0, TIP.1, move |p| {
+            let text = name.get();
+            let (w, h) = p.measure(text, SMALL)?;
+            let wide = (w + 20.0).min(TIP.0);
+            let x = (TIP.0 - wide) * 0.5;
+            p.fill_round_rect(x, 0.0, wide, TIP.1, TIP.1 * 0.5, t.text.with_alpha(0.96));
+            p.text(
+                text,
+                x + 10.0,
+                (TIP.1 - h) * 0.5 - 0.5,
+                SMALL,
+                TIP.0,
+                t.surface,
+            )
+        })?;
         Ok(())
     }
 
@@ -1625,11 +1887,22 @@ impl ControlScene {
         if before.bluetooth != view.bluetooth || before.bluetooth_line != view.bluetooth_line {
             self.layers.redraw_fade(self.tiles[BLUETOOTH].1, fade)?;
         }
-        if before.mic != view.mic {
-            self.layers.redraw_fade(self.tiles[MIC].1, fade)?;
-        }
-        if before.awake != view.awake {
-            self.layers.redraw_fade(self.tiles[AWAKE].1, fade)?;
+        let changed = [
+            (before.mic != view.mic, ControlHit::Mic),
+            (before.awake != view.awake, ControlHit::Awake),
+            (
+                before.quick.hotspot != view.quick.hotspot,
+                ControlHit::Quick(Quick::Hotspot),
+            ),
+            (
+                before.quick.saver != view.quick.saver,
+                ControlHit::Quick(Quick::Saver),
+            ),
+        ];
+        for (_, hit) in changed.into_iter().filter(|c| c.0) {
+            if let Some(i) = hit.tile() {
+                self.layers.redraw_fade(self.tiles[i].1, fade)?;
+            }
         }
         if before.media != view.media {
             self.layers.redraw_fade(self.media_layer, fade)?;
@@ -1671,6 +1944,9 @@ impl ControlScene {
                 || names(&before) != names(view)
                 || before.mic != view.mic
                 || before.battery != view.battery
+                || before.battery_left.map(|s| s / 60) != view.battery_left.map(|s| s / 60)
+                || before.power_armed != view.power_armed
+                || before.quick != view.quick
                 || before.note != view.note;
             let level = before.volume != view.volume || before.sound != view.sound;
             if state {
@@ -1838,6 +2114,33 @@ impl ControlScene {
         };
         let rect = hit.and_then(|h| hover_rect(self.page.get(), h, rows));
         let time = if tuning.reduced_motion { 0.0 } else { 0.12 } * tuning.time_scale;
+        // A round tile has no label: its name appears above it after a
+        // moment, and goes at once.
+        let named = (self.page.get() == Page::Main)
+            .then_some(hit)
+            .flatten()
+            .and_then(|h| Some((round_name(h)?, h.tile()?)));
+        let tip = co(&self.tip)?;
+        match named {
+            Some((name, i)) => {
+                self.tip_text.set(name);
+                self.layers.redraw_one(self.tip_layer)?;
+                let (x, y, w, _) = slot(i);
+                let left = (x + w * 0.5 - TIP.0 * 0.5).clamp(4.0, K::OPEN_WIDTH - TIP.0 - 4.0);
+                tip.StopAnimation(&crate::anim::h("Opacity"))?;
+                self.tip.SetOpacity(0.0)?;
+                self.tip.SetOffset(v3(left, y - TIP.1 - 6.0))?;
+                tween_scalar(
+                    &self.c,
+                    &tip,
+                    "Opacity",
+                    1.0,
+                    time,
+                    0.35 * tuning.time_scale,
+                )?;
+            }
+            None => tween_scalar(&self.c, &tip, "Opacity", 0.0, time * 0.5, 0.0)?,
+        }
         match rect {
             Some((x, y, w, h, r)) => {
                 let g = co(&self.hover_shape)?;
@@ -2024,26 +2327,22 @@ mod tests {
     }
 
     #[test]
-    fn other_tiles_and_round_buttons() {
-        let (y2, y3) = (ROW_Y[2] + 30.0, ROW_Y[3] + 30.0);
-        assert_eq!(at(Page::Main, 40.0, y2), Some(ControlHit::Mic));
-        assert_eq!(at(Page::Main, 120.0, y2), Some(ControlHit::Mic));
-        assert_eq!(at(Page::Main, 40.0, y3), Some(ControlHit::Awake));
-        assert_eq!(at(Page::Main, RIGHT_X + 40.0, y3), Some(ControlHit::Lock));
-        assert_eq!(
-            at(Page::Main, ROUND_X[0] + 30.0, y2),
-            Some(ControlHit::Snip)
-        );
-        assert_eq!(
-            at(Page::Main, ROUND_X[1] + 30.0, y2),
-            Some(ControlHit::Settings)
-        );
-        // Between the two round buttons there is nothing.
-        assert_eq!(at(Page::Main, ROUND_X[0] + TILE_H + 8.0, y2), None);
-        for hit in [ControlHit::Mic, ControlHit::Snip, ControlHit::WifiList] {
-            assert!(hit.tile().is_some());
+    fn every_tile_is_its_own_control() {
+        for i in 2..TILES {
+            let (x, y, w, h) = slot(i);
+            let want = tile_hit(i);
+            assert_eq!(at(Page::Main, x + w * 0.5, y + h * 0.5), Some(want));
+            assert_eq!(want.tile(), Some(i));
         }
+        // The round tiles end where the slider cards begin, inside the
+        // drop-down, and the gaps between them belong to nothing.
+        let (x, y, w, h) = slot(TILES - 1);
+        assert!(y + h <= CARD_Y[0]);
+        assert!(x + w <= K::OPEN_WIDTH - PAD + 0.01);
+        let (x0, y0, w0, _) = slot(2 + PILLS.len());
+        assert_eq!(at(Page::Main, x0 + w0 + 4.0, y0 + 10.0), None);
         assert_eq!(ControlHit::Mute.tile(), None);
+        assert!(ControlHit::WifiList.tile().is_some());
     }
 
     #[test]

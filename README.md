@@ -36,7 +36,7 @@ no admin rights, no telemetry, no web view.
   <tr>
     <td><img src="docs/card-control.png" alt="Control center"></td>
     <td><img src="docs/card-calendar.png" alt="Calendar"></td>
-    <td><img src="docs/card-sound.png" alt="Sound mixer"></td>
+    <td><img src="docs/card-battery.png" alt="Battery and power"></td>
   </tr>
 </table>
 
@@ -78,13 +78,20 @@ deleted afterwards.
   - **Wi-Fi**: networks in range; join one that has a saved profile; disconnect.
   - **Sound**: output and microphone level, mute, a volume per app, and
     switching the default output or microphone.
-  - **Battery**.
+  - **Battery**: charge, time left, power mode (efficiency / balanced /
+    performance), energy saver, battery usage, and Sleep / Restart / Shut down
+    (each asks for a second click). The bar's battery icon gains a bolt while
+    plugged in.
   - **Notifications**: the six newest with app icons, dismiss, clear all;
     a click opens the app (or the file, for a download).
   - **Date and time**: a month calendar.
-- **Control center**: Wi-Fi, Bluetooth, microphone mute, keep awake, media
-  controls for the current media session, screen snip, Settings, lock,
-  brightness and volume sliders.
+- **Control center**: pills for Wi-Fi, Bluetooth, mobile hotspot, microphone,
+  keep awake and energy saver; media controls for the current media session;
+  round tiles for airplane mode, night light, focus, nearby sharing, project,
+  cast, accessibility, live captions, display, screen snip, lock and Settings
+  (hover one to see its name); brightness and volume sliders. Hotspot,
+  microphone and keep awake switch in place. Windows gives apps no way to
+  switch the others, so those tiles open Windows' own page or panel for them.
 - **Motion**: drop-downs grow out of the item that opened them, slide across
   when you pick another item, and highlights glide. Animation runs in the
   system compositor.
@@ -151,7 +158,7 @@ only. Nothing is written to disk, logged or sent anywhere.
 ## Things that are not official Windows APIs
 
 Almost everything uses documented APIs, cited in comments next to their first
-use. Two things do not, and may stop working after a Windows update:
+use. A few things do not, and may stop working after a Windows update:
 
 - **Switching the default sound device** uses the undocumented `IPolicyConfig`
   COM interface (Windows has no documented way to do this). A refusal is shown
@@ -160,6 +167,15 @@ use. Two things do not, and may stop working after a Windows update:
   (Windows' own record of programs that have shown a tray icon) to decide which
   running programs to list. It is only read. If it is missing, the list falls
   back to programs that own a window but show none.
+
+- **Power mode** on the battery page uses two functions `powrprof.dll` exports
+  without documentation (`PowerGetEffectiveOverlayScheme`,
+  `PowerSetActiveOverlayScheme`). They are looked up by name; if either is
+  missing the row is left out.
+- **Project, Cast and Live captions** have no documented address, so the tiles
+  start Windows' own `DisplaySwitch.exe`, `LiveCaptions.exe` and the
+  `ms-settings-connectabledevices:devicediscovery` panel, falling back to a
+  documented Settings page when a program is not there.
 
 ## Known limits
 

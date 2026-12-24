@@ -276,6 +276,95 @@ pub fn draw(p: &Painter, id: char, cx: f32, cy: f32, size: f32, c: Rgba) -> Resu
             pen.line(&[Move(5.4, 5.4), Line(14.6, 14.6)])?;
             pen.line(&[Move(14.6, 5.4), Line(5.4, 14.6)])?;
         }
+        glyph::AIRPLANE => {
+            pen.line(&[Move(10.0, 2.8), Line(10.0, 16.6)])?;
+            pen.line(&[Move(3.0, 12.0), Line(10.0, 7.4), Line(17.0, 12.0)])?;
+            pen.line(&[Move(7.0, 17.4), Line(10.0, 15.2), Line(13.0, 17.4)])?;
+        }
+        glyph::HOTSPOT => {
+            // A dot sending in both directions.
+            pen.dot(10.0, 10.0, 1.5);
+            pen.line(&[Move(6.6, 6.6), Arc(4.8, 6.6, 13.4, false)])?;
+            pen.line(&[Move(13.4, 6.6), Arc(4.8, 13.4, 13.4, true)])?;
+            pen.line(&[Move(4.1, 4.1), Arc(8.34, 4.1, 15.9, false)])?;
+            pen.line(&[Move(15.9, 4.1), Arc(8.34, 15.9, 15.9, true)])?;
+        }
+        glyph::SAVER => {
+            // A leaf.
+            pen.line(&[
+                Move(4.4, 15.6),
+                Quad(3.6, 4.6, 15.6, 4.4),
+                Quad(16.4, 15.4, 4.4, 15.6),
+                Close,
+            ])?;
+            pen.line(&[Move(4.4, 15.6), Line(11.0, 9.0)])?;
+        }
+        glyph::NIGHT => {
+            // A crescent.
+            pen.line(&[
+                Move(12.6, 3.9),
+                Arc(6.8, 2.8, 10.0, false),
+                Arc(6.8, 12.6, 16.1, false),
+                Quad(6.8, 10.0, 12.6, 3.9),
+                Close,
+            ])?;
+        }
+        glyph::NEARBY => {
+            // An arrow leaving a tray.
+            pen.line(&[
+                Move(4.2, 11.4),
+                Line(4.2, 16.2),
+                Line(15.8, 16.2),
+                Line(15.8, 11.4),
+            ])?;
+            pen.line(&[Move(10.0, 12.6), Line(10.0, 3.4)])?;
+            pen.line(&[Move(6.6, 6.6), Line(10.0, 3.2), Line(13.4, 6.6)])?;
+        }
+        glyph::PROJECT => {
+            // A screen, and the way out to another.
+            pen.frame(2.4, 5.6, 9.6, 8.0, 1.6);
+            pen.line(&[Move(14.0, 9.6), Line(17.8, 9.6)])?;
+            pen.line(&[Move(15.8, 7.6), Line(17.8, 9.6), Line(15.8, 11.6)])?;
+            pen.line(&[Move(5.0, 16.0), Line(9.4, 16.0)])?;
+        }
+        glyph::CAST => {
+            // A screen with waves from its corner.
+            pen.line(&[
+                Move(3.4, 7.4),
+                Line(3.4, 5.4),
+                Quad(3.4, 4.2, 4.6, 4.2),
+                Line(15.4, 4.2),
+                Quad(16.6, 4.2, 16.6, 5.4),
+                Line(16.6, 14.6),
+                Quad(16.6, 15.8, 15.4, 15.8),
+                Line(12.0, 15.8),
+            ])?;
+            pen.dot(3.9, 15.3, 1.1);
+            pen.line(&[Move(3.4, 12.2), Arc(3.6, 7.0, 15.8, true)])?;
+            pen.line(&[Move(3.4, 9.6), Arc(6.2, 9.6, 15.8, true)])?;
+        }
+        glyph::ACCESS => {
+            // A figure with open arms.
+            pen.ring(10.0, 4.4, 1.7);
+            pen.line(&[Move(4.4, 8.2), Line(15.6, 8.2)])?;
+            pen.line(&[Move(10.0, 8.2), Line(10.0, 12.2)])?;
+            pen.line(&[Move(6.8, 17.4), Line(10.0, 12.2), Line(13.2, 17.4)])?;
+        }
+        glyph::CAPTIONS => {
+            pen.frame(2.6, 4.6, 14.8, 10.8, 2.2);
+            pen.line(&[Move(5.6, 9.0), Line(8.8, 9.0)])?;
+            pen.line(&[Move(11.2, 9.0), Line(14.4, 9.0)])?;
+            pen.line(&[Move(5.6, 12.0), Line(11.6, 12.0)])?;
+        }
+        glyph::FOCUS => {
+            pen.ring(10.0, 10.0, 7.2);
+            pen.line(&[Move(6.6, 10.0), Line(13.4, 10.0)])?;
+        }
+        glyph::DISPLAY => {
+            pen.frame(3.0, 3.8, 14.0, 9.6, 1.6);
+            pen.line(&[Move(10.0, 13.4), Line(10.0, 16.4)])?;
+            pen.line(&[Move(6.8, 16.4), Line(13.2, 16.4)])?;
+        }
         _ => return Ok(false),
     }
     Ok(true)

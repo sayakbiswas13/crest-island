@@ -24,6 +24,19 @@ pub mod glyph {
     pub const CLOSE: char = '\u{E711}';
     /// Programs running in the background.
     pub const APPS: char = '\u{E71D}';
+    // Quick settings. These ids have no font glyph behind them: every one
+    // is drawn in `icons.rs`.
+    pub const AIRPLANE: char = '\u{F100}';
+    pub const HOTSPOT: char = '\u{F101}';
+    pub const SAVER: char = '\u{F102}';
+    pub const NIGHT: char = '\u{F103}';
+    pub const NEARBY: char = '\u{F104}';
+    pub const PROJECT: char = '\u{F105}';
+    pub const CAST: char = '\u{F106}';
+    pub const ACCESS: char = '\u{F107}';
+    pub const CAPTIONS: char = '\u{F108}';
+    pub const FOCUS: char = '\u{F109}';
+    pub const DISPLAY: char = '\u{F10A}';
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,8 +129,21 @@ pub struct SoundView {
     pub inputs: Vec<(String, bool)>,
 }
 
+/// The quick settings whose state Windows lets an app read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuickView {
+    /// Mobile hotspot; `Unavailable` when this PC cannot share a connection.
+    pub hotspot: Toggle,
+    /// Energy saver is on.
+    pub saver: bool,
+    /// Windows' power mode: 0 best efficiency, 1 balanced, 2 best
+    /// performance; `None` when it cannot be read.
+    pub power_mode: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlView {
+    pub quick: QuickView,
     pub sound: SoundView,
     /// Programs running without a window.
     pub apps: Vec<AppRow>,
@@ -146,6 +172,11 @@ pub struct ControlView {
     pub awake: bool,
     /// (percent, charging, on mains power); `None` without a battery.
     pub battery: Option<(Option<u8>, bool, bool)>,
+    /// Seconds of battery left, when Windows has an estimate.
+    pub battery_left: Option<u32>,
+    /// The power button (0 sleep, 1 restart, 2 shut down) waiting for a
+    /// second click.
+    pub power_armed: Option<usize>,
     pub notices: NoticeList,
     /// How many notifications are scrolled off above the first row shown.
     pub notice_scroll: usize,

@@ -85,6 +85,14 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         return Ok(0);
     }
+    if flag(args, "--power-mode-check") {
+        // Sets the power mode to what it already is: changes nothing.
+        match island_system::power_mode_check() {
+            Ok(mode) => println!("power mode {mode}: set call accepted"),
+            Err(why) => println!("power mode: {why}"),
+        }
+        return Ok(0);
+    }
     if flag(args, "--system-exercise") {
         return Ok(system_exercise());
     }
@@ -200,6 +208,13 @@ fn system_probe(seconds: f64, scan_wifi: bool) -> i32 {
                     apps.iter().filter(|a| a.icon.is_some()).count()
                 ),
                 Event::AppsFailed(why) => println!("{at:7.0} ms  AppsFailed: {why}"),
+                Event::Quick(q) => println!(
+                    "{at:7.0} ms  Quick: hotspot {:?}, power mode {:?}, energy saver {}",
+                    q.hotspot,
+                    q.power_mode,
+                    if q.energy_saver { "on" } else { "off" }
+                ),
+                Event::QuickFailed(why) => println!("{at:7.0} ms  QuickFailed: {why}"),
                 Event::SoundFailed(why) => println!("{at:7.0} ms  SoundFailed: {why}"),
                 // Counts only: device and app names are the user's.
                 Event::Mixer(m) => println!(

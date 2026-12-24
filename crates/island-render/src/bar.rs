@@ -82,8 +82,8 @@ struct BarState {
     bluetooth: (Toggle, bool),
     /// How many notifications; `None` hides the bell (no access).
     notices: Option<usize>,
-    /// (percent, charging); `None` without a battery.
-    battery: Option<(Option<u8>, bool)>,
+    /// (percent, charging, on mains power); `None` without a battery.
+    battery: Option<(Option<u8>, bool, bool)>,
     clock: String,
     /// Where each status icon was last drawn: (item, left, right) in the
     /// right-hand layer's own DIPs.
@@ -506,7 +506,7 @@ impl BarScene {
                 }
                 // Everything else packs leftwards from the bell.
                 let mut x = RIGHT_WIDTH - B::BELL_WIDTH - 10.0;
-                if let Some((percent, charging)) = s.battery {
+                if let Some((percent, charging, plugged)) = s.battery {
                     let right_edge = x + 5.0;
                     let ink = if charging { t.accent } else { t.text };
                     if let Some(pc) = percent {
@@ -529,6 +529,26 @@ impl BarScene {
                     if let Some(pc) = percent {
                         let w = (14.0 * f32::from(pc.min(100)) / 100.0).max(1.5);
                         p.fill_round_rect(x + 2.5, 12.5, w, 6.0, 1.5, ink);
+                    }
+                    // On mains power: a bolt beside the battery (in the accent
+                    // colour while it is charging).
+                    if plugged {
+                        x -= 8.0;
+                        use crate::gfx::Seg::{Close, Line, Move};
+                        p.path(
+                            &[
+                                Move(x + 4.6, 10.0),
+                                Line(x + 0.6, 16.4),
+                                Line(x + 3.2, 16.4),
+                                Line(x + 2.2, 22.0),
+                                Line(x + 6.4, 15.0),
+                                Line(x + 3.8, 15.0),
+                                Close,
+                            ],
+                            true,
+                            0.6,
+                            ink,
+                        )?;
                     }
                     zones.push((StatusItem::Battery, x - 6.0, right_edge));
                     x -= 14.0;
@@ -803,8 +823,8 @@ impl BarScene {
         self.layers.redraw_fade(self.right_layer, STATUS_FADE)
     }
 
-    /// Battery (percent, charging); `None` hides it.
-    pub fn set_battery(&mut self, battery: Option<(Option<u8>, bool)>) -> Result<()> {
+    /// Battery (percent, charging, on mains power); `None` hides it.
+    pub fn set_battery(&mut self, battery: Option<(Option<u8>, bool, bool)>) -> Result<()> {
         if self.state.borrow().battery == battery {
             return Ok(());
         }

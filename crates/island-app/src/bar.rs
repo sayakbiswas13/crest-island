@@ -31,11 +31,11 @@ use island_render::theme::Theme;
 use island_render::{
     AppRow, BarScene, CalendarView, Composition, ControlHit, ControlScene, ControlView, DeviceRow,
     Gfx, IconImage, Knob, MediaView, Motion, NetworkList, NetworkRow, NoticeList, NoticeRow, Page,
-    PanelScene, Slider, SoundView, StatusItem, Toggle,
+    PanelScene, Quick, QuickView, Slider, SoundView, StatusItem, Toggle,
 };
 use island_system::{
     BackgroundApp, Battery, Device, Event, Icon, MediaAction, MediaState, Mixer, Network, Networks,
-    Notices, RadioKind, RadioState, System, VolumeState,
+    Notices, QuickState, RadioKind, RadioState, System, VolumeState,
 };
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -286,6 +286,10 @@ struct SysState {
     apps_menu_hot: Option<usize>,
     /// This app is holding the PC and display awake.
     awake: bool,
+    /// Hotspot and energy saver; `None` until first read.
+    quick: Option<QuickState>,
+    /// Battery page: the power button waiting for its second click.
+    power_armed: Option<usize>,
     /// `None` until first read. Held in memory only, never written anywhere.
     notices: Option<Notices>,
     /// Why the last change was refused, shown in the control center.
@@ -815,6 +819,7 @@ impl App {
         if self.last_hit == Hit::Outside && hit != Hit::Outside {
             if let Some(system) = &self.system {
                 system.refresh_notices();
+                system.refresh_quick();
             }
         }
         self.last_hit = hit;
@@ -1112,7 +1117,7 @@ impl App {
             .sys
             .battery
             .filter(|b| b.present)
-            .map(|b| (b.percent, b.charging));
+            .map(|b| (b.percent, b.charging, b.on_ac));
         let volume = self.sys.volume;
         let toggle = |s: RadioState| match s {
             RadioState::On => Toggle::On,
@@ -1232,6 +1237,8 @@ impl App {
                 .battery
                 .filter(|b| b.present)
                 .map(|b| (b.percent, b.charging, b.on_ac)),
+            battery_left: self.sys.battery.and_then(|b| b.seconds_left),
+            power_armed: self.sys.power_armed,
             mic: self.sys.mic,
             apps: self
                 .sys
@@ -1281,6 +1288,15 @@ impl App {
                     .collect(),
             },
             awake: self.sys.awake,
+            quick: QuickView {
+                hotspot: match self.sys.quick.map(|q| q.hotspot) {
+                    Some(RadioState::On) => Toggle::On,
+                    Some(RadioState::Off) => Toggle::Off,
+                    _ => Toggle::Unavailable,
+                },
+                saver: self.sys.quick.is_some_and(|q| q.energy_saver),
+                power_mode: self.sys.quick.and_then(|q| q.power_mode).map(usize::from),
+            },
             notices,
             wifi: toggle(self.sys.radios[0]),
             wifi_line,
@@ -1417,6 +1433,12 @@ impl App {
         }
         self.page = page;
         self.sys.note.clear();
+        self.sys.power_armed = None;
+        if page == Page::Battery {
+            if let Some(system) = &self.system {
+                system.refresh_quick();
+            }
+        }
         if page == Page::Wifi {
             self.scan_wifi();
         }
@@ -1494,6 +1516,11 @@ impl App {
 
     /// A full click on something in the control center.
     fn control_clicked(&mut self, hit: ControlHit) {
+        // A click on anything else lets go of an armed power button.
+        if self.sys.power_armed.is_some() && !matches!(hit, ControlHit::Power(_)) {
+            self.sys.power_armed = None;
+            self.push_controls();
+        }
         // With a row menu open, a click anywhere else only closes it.
         if self.sys.apps_armed.is_some() && !matches!(hit, ControlHit::Menu(_)) {
             self.sys.apps_armed = None;
@@ -1621,6 +1648,62 @@ impl App {
             ControlHit::Settings => {
                 self.close_panel();
                 open_uri("ms-settings:");
+            }
+            ControlHit::PowerMode(mode) => {
+                if let Some(quick) = &mut self.sys.quick {
+                    quick.power_mode = Some(mode as u8);
+                    self.sys.note.clear();
+                    if let Some(system) = &self.system {
+                        system.set_power_mode(mode as u8);
+                    }
+                    self.push_controls();
+                }
+            }
+            // Sleep, restart, shut down: the first click arms the button
+            // ("Confirm"), the second one acts.
+            ControlHit::Power(action) => {
+                if self.sys.power_armed != Some(action) {
+                    self.sys.power_armed = Some(action);
+                    self.push_controls();
+                    return;
+                }
+                self.sys.power_armed = None;
+                self.close_panel();
+                power_action(action);
+            }
+            ControlHit::Row(i) if self.page == Page::Battery => {
+                self.close_panel();
+                open_uri(if i == 0 {
+                    "ms-settings:batterysaver"
+                } else {
+                    "ms-settings:batterysaver-usagedetails"
+                });
+            }
+            // The hotspot is the one quick setting Windows lets an app
+            // switch: show the new state at once, then the real one.
+            ControlHit::Quick(Quick::Hotspot) => {
+                if let Some(quick) = &mut self.sys.quick {
+                    let on = match quick.hotspot {
+                        RadioState::On => false,
+                        RadioState::Off => true,
+                        RadioState::Unavailable => {
+                            self.close_panel();
+                            open_uri("ms-settings:network-mobilehotspot");
+                            return;
+                        }
+                    };
+                    quick.hotspot = if on { RadioState::On } else { RadioState::Off };
+                    self.sys.note.clear();
+                    if let Some(system) = &self.system {
+                        system.set_hotspot(on);
+                    }
+                    self.push_controls();
+                }
+            }
+            // The rest have no API: each opens Windows' own page or panel.
+            ControlHit::Quick(quick) => {
+                self.close_panel();
+                open_quick(quick);
             }
             // "Clear all": only when there is something to clear.
             ControlHit::Switch if self.page == Page::Notifications => {
@@ -1882,8 +1965,12 @@ impl App {
                     self.sys.mic = mic;
                     controls = true;
                 }
-                Event::SoundFailed(why) => {
+                Event::SoundFailed(why) | Event::QuickFailed(why) => {
                     self.sys.note = why.to_owned();
+                    controls = true;
+                }
+                Event::Quick(quick) => {
+                    self.sys.quick = Some(quick);
                     controls = true;
                 }
                 Event::Apps(apps) => {
@@ -2489,10 +2576,14 @@ impl App {
                         | ControlHit::Dismiss(_)
                         | ControlHit::Disconnect(_)
                         | ControlHit::Menu(_)
+                        | ControlHit::Quick(Quick::Hotspot)
                         | ControlHit::Track(Slider::Brightness, _),
                     ) => {}
                     Some(ControlHit::Row(_))
                         if matches!(self.page, Page::Wifi | Page::Notifications | Page::Apps) => {}
+                    // Arming a power button is harmless; the second press
+                    // (which would act) is refused.
+                    Some(ControlHit::Power(i)) if self.sys.power_armed == Some(i) => {}
                     Some(ControlHit::Track(slider, v)) => self.drag_to(slider, v),
                     Some(ControlHit::Level(knob, v)) => {
                         self.knob_to(knob, v);
@@ -2916,6 +3007,8 @@ pub fn run(opts: Options) -> Result<i32> {
             apps_scroll: 0,
             apps_menu_hot: None,
             awake: false,
+            quick: None,
+            power_armed: None,
             notices: None,
             note: String::new(),
         },
@@ -3008,6 +3101,55 @@ pub fn run(opts: Options) -> Result<i32> {
 
 /// Open a Windows settings page or system list. Runs on its own thread so
 /// the bar never waits for the shell.
+/// Sleep (0), restart (1) or shut down (2), on the user's second click.
+/// Restart and shut down go through Windows' own `shutdown.exe`:
+/// <https://learn.microsoft.com/windows-server/administration/windows-commands/shutdown>
+fn power_action(action: usize) {
+    if action == 0 {
+        // Returns only when the PC wakes: never on the UI thread.
+        std::thread::spawn(island_system::sleep_now);
+        return;
+    }
+    if let Some(program) = island_system::system_program("shutdown.exe") {
+        let _ = std::process::Command::new(program)
+            .args([if action == 1 { "/r" } else { "/s" }, "/t", "0"])
+            .spawn();
+    }
+}
+
+/// Open what Windows itself offers for a quick setting it gives apps no
+/// way to switch. The settings pages are the documented `ms-settings:`
+/// ones: <https://learn.microsoft.com/windows/apps/develop/launch/launch-settings>
+///
+/// Three have no documented address, so Windows' own programs are started
+/// instead when they are present (not on Microsoft Learn; checked on build
+/// 26300), with a documented settings page to fall back on:
+/// `DisplaySwitch.exe` shows the Project panel, `LiveCaptions.exe` starts
+/// live captions, and `ms-settings-connectabledevices:devicediscovery` is
+/// the Cast panel.
+fn open_quick(quick: Quick) {
+    let program = |name: &str, fallback: &'static str| match island_system::system_program(name) {
+        Some(path) => open_target(path.to_string_lossy().into_owned()),
+        None => open_uri(fallback),
+    };
+    match quick {
+        Quick::Airplane => open_uri("ms-settings:network-airplanemode"),
+        Quick::Hotspot => open_uri("ms-settings:network-mobilehotspot"),
+        Quick::Saver => open_uri("ms-settings:batterysaver"),
+        Quick::NightLight => open_uri("ms-settings:nightlight"),
+        Quick::Nearby => open_uri("ms-settings:crossdevice"),
+        Quick::Project => program("DisplaySwitch.exe", "ms-settings:display"),
+        Quick::Cast => open_uri("ms-settings-connectabledevices:devicediscovery"),
+        Quick::Access => open_uri("ms-settings:easeofaccess-display"),
+        Quick::Captions => program(
+            "LiveCaptions.exe",
+            "ms-settings:easeofaccess-closedcaptioning",
+        ),
+        Quick::Focus => open_uri("ms-settings:quiethours"),
+        Quick::Display => open_uri("ms-settings:display"),
+    }
+}
+
 fn open_uri(uri: &'static str) {
     open_target(uri.to_string());
 }

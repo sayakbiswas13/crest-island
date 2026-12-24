@@ -18,6 +18,7 @@ mod mic;
 mod mixer;
 mod notifications;
 mod power;
+mod quick;
 mod radios;
 mod wait;
 mod wifi;
@@ -32,6 +33,7 @@ pub use media::{MediaAction, MediaState};
 pub use mixer::{sound_switch_check, AppVolume, Mixer, SoundDevice};
 pub use notifications::{official_change_event, Icon, Notice, Notices};
 pub use power::Battery;
+pub use quick::{power_mode_check, sleep_now, system_program, QuickState};
 pub use radios::{RadioKind, RadioState};
 pub use wifi::{Network, Networks};
 
@@ -72,6 +74,10 @@ pub enum Event {
     AppsFailed(&'static str),
     /// A sound change was refused.
     SoundFailed(&'static str),
+    /// Hotspot and energy saver, at start and after [`System::refresh_quick`].
+    Quick(QuickState),
+    /// The hotspot could not be switched.
+    QuickFailed(&'static str),
     /// The user's notifications. Never log or store what is inside.
     Notices(Notices),
 }
@@ -104,6 +110,7 @@ pub struct System {
     mic: Sender<mic::Cmd>,
     mixer: Sender<mixer::Cmd>,
     apps: Sender<apps::Cmd>,
+    quick: Sender<quick::Cmd>,
 }
 
 impl System {
@@ -122,6 +129,7 @@ impl System {
             mic: mic::start(out.clone()),
             mixer: mixer::start(out.clone()),
             apps: apps::start(out.clone()),
+            quick: quick::start(out.clone()),
             power: {
                 devices::start(out.clone());
                 power::start(out)
@@ -233,8 +241,25 @@ impl System {
         let _ = self.notices.send(notifications::Cmd::ClearAll);
     }
 
-    /// Re-read the battery (call on `WM_POWERBROADCAST`).
+    /// Read the hotspot and energy saver again; arrives as [`Event::Quick`].
+    pub fn refresh_quick(&self) {
+        let _ = self.quick.send(quick::Cmd::Refresh);
+    }
+
+    /// Windows' power mode (0 efficiency, 1 balanced, 2 performance), then
+    /// read it back. Unofficial: see `quick.rs`.
+    pub fn set_power_mode(&self, mode: u8) {
+        let _ = self.quick.send(quick::Cmd::PowerMode(mode));
+    }
+
+    /// Switch the mobile hotspot, then read it back.
+    pub fn set_hotspot(&self, on: bool) {
+        let _ = self.quick.send(quick::Cmd::Hotspot(on));
+    }
+
+    /// Re-read the battery and energy saver (call on `WM_POWERBROADCAST`).
     pub fn refresh_battery(&self) {
+        let _ = self.quick.send(quick::Cmd::Refresh);
         let _ = self.power.send(());
     }
 }

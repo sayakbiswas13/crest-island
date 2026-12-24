@@ -36,12 +36,12 @@ pub mod bar {
 /// Fixed measurements of the control center window, at the right of the bar.
 pub mod control {
     pub const WINDOW_WIDTH: f32 = 416.0;
-    pub const WINDOW_HEIGHT: f32 = 504.0;
+    pub const WINDOW_HEIGHT: f32 = 620.0;
     pub const MARGIN: f32 = 28.0;
     pub const TOP: f32 = 8.0;
     pub const RADIUS: f32 = 32.0;
     pub const OPEN_WIDTH: f32 = 360.0;
-    pub const OPEN_HEIGHT: f32 = 468.0;
+    pub const OPEN_HEIGHT: f32 = 584.0;
     /// Width while closed; it grows leftwards from its right edge.
     pub const CLOSED_WIDTH: f32 = 160.0;
     /// Right edge of the shape inside the window.
