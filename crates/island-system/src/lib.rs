@@ -36,7 +36,7 @@ pub use notifications::{official_change_event, Icon, Notice, Notices};
 pub use power::Battery;
 pub use quick::{power_mode_check, sleep_now, system_program, QuickState};
 pub use radios::{RadioKind, RadioState};
-pub use wifi::{Network, Networks};
+pub use wifi::{probe as probe_wifi, Lock, Network, Networks};
 
 /// Called from a background thread after an [`Event`] has been queued, to
 /// wake the consumer. Must not block.
@@ -65,6 +65,12 @@ pub enum Event {
     /// list sent before it is what Windows already knew.
     WifiScanning(bool),
     WifiFailed(&'static str),
+    /// The rows of [`Event::Networks`] are only the saved networks (true):
+    /// Windows is keeping back which networks are in range until this app
+    /// may use location.
+    WifiLimited(bool),
+    /// A connection this app asked for has been made.
+    WifiJoined,
     /// Paired Bluetooth devices, connected ones first.
     Devices(Vec<Device>),
     /// A device could not be asked to connect or disconnect.
@@ -193,6 +199,17 @@ impl System {
     /// Join a network Windows has a saved profile for.
     pub fn connect_wifi(&self, profile: &str) {
         let _ = self.wifi.send(wifi::Cmd::Connect(profile.to_string()));
+    }
+
+    /// Join a network Windows has no saved profile for, with the password
+    /// if it wants one. The password is handed to Windows and not kept.
+    pub fn join_wifi(&self, network: &Network, key: Option<String>) {
+        let _ = self.wifi.send(wifi::Cmd::Join {
+            name: network.name.clone(),
+            ssid: network.ssid.clone(),
+            lock: network.lock,
+            key,
+        });
     }
 
     /// Leave the Wi-Fi network this PC is on.

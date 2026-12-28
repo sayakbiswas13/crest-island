@@ -30,8 +30,8 @@ use island_render::gfx::DeviceKind;
 use island_render::theme::Theme;
 use island_render::{
     AppRow, BarScene, CalendarView, Composition, ControlHit, ControlScene, ControlView, DeviceRow,
-    Gfx, IconImage, Knob, MediaView, Motion, NetworkList, NetworkRow, NoticeList, NoticeRow, Page,
-    PanelScene, Quick, QuickView, Slider, SoundView, StatusItem, Toggle,
+    Gfx, IconImage, KeyView, Knob, MediaView, Motion, NetworkList, NetworkRow, NoticeList,
+    NoticeRow, Page, PanelScene, Quick, QuickView, Slider, SoundView, StatusItem, Toggle,
 };
 use island_system::{
     BackgroundApp, Battery, Device, Event, Icon, MediaAction, MediaState, Mixer, Network, Networks,
@@ -39,7 +39,9 @@ use island_system::{
 };
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
@@ -47,8 +49,8 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
@@ -85,6 +87,12 @@ const WM_ISLAND_REDRAW: u32 = WM_APP + 2;
 const WM_APPBAR: u32 = WM_APP + 3;
 /// A background integration has queued an event.
 const WM_ISLAND_SYSTEM: u32 = WM_APP + 4;
+/// A drop-down window stopped being the active one (posted to itself, so
+/// it is handled outside the call that caused it).
+const WM_ISLAND_KEYLOST: u32 = WM_APP + 5;
+/// Longest password the field takes (64 hexadecimal digits is the longest
+/// Windows accepts).
+const KEY_MAX: usize = 64;
 
 pub const CMD_GOTO: usize = 1;
 pub const CMD_SLOW: usize = 2;
@@ -262,6 +270,18 @@ struct MonitorBar {
     fullscreen: bool,
 }
 
+/// A network's password being typed. It lives here only until it is handed
+/// to Windows or the page is left, and is never written or logged.
+struct KeyEntry {
+    network: Network,
+    text: String,
+    show: bool,
+    busy: bool,
+    error: String,
+    /// The window that had the keyboard before the page took it.
+    back_to: HWND,
+}
+
 /// The last state each integration reported.
 struct SysState {
     volume: Option<VolumeState>,
@@ -294,6 +314,14 @@ struct SysState {
     quick: Option<QuickState>,
     /// A fresh look for Wi-Fi networks is running.
     wifi_scanning: bool,
+    /// The list holds only the saved networks (no location access).
+    wifi_limited: bool,
+    /// The network being joined or left, and the word shown on its row.
+    wifi_busy: Option<(String, &'static str)>,
+    /// The same for a Bluetooth device.
+    bt_busy: Option<(String, &'static str)>,
+    /// The password page, while it is open.
+    key: Option<KeyEntry>,
     /// Battery page: the power button waiting for its second click.
     power_armed: Option<usize>,
     /// `None` until first read. Held in memory only, never written anywhere.
@@ -608,7 +636,7 @@ impl MonitorBar {
                 let right = w - BAR::EDGE_PAD;
                 return Some((right - BAR::CLOCK_WIDTH - 6.0, right + 6.0));
             }
-            Page::Wifi => StatusItem::Wifi,
+            Page::Wifi | Page::WifiKey => StatusItem::Wifi,
             Page::Bluetooth => StatusItem::Bluetooth,
             Page::Sound | Page::Output | Page::Input => StatusItem::Volume,
             Page::Battery => StatusItem::Battery,
@@ -1200,6 +1228,10 @@ impl App {
                         secured: n.secured,
                         connected: n.connected,
                         known: n.profile.is_some(),
+                        busy: match &self.sys.wifi_busy {
+                            Some((name, word)) if *name == n.name => word,
+                            _ => "",
+                        },
                     })
                     .collect(),
             ),
@@ -1334,6 +1366,20 @@ impl App {
             }),
             networks,
             wifi_searching: self.sys.wifi_scanning,
+            wifi_limited: self.sys.wifi_limited,
+            key: self
+                .sys
+                .key
+                .as_ref()
+                .map_or_else(KeyView::default, |k| KeyView {
+                    name: k.network.name.clone(),
+                    signal: k.network.signal,
+                    typed: k.text.chars().count(),
+                    shown: k.show.then(|| k.text.clone()),
+                    ready: k.network.lock.key_fits(&k.text),
+                    busy: k.busy,
+                    error: k.error.clone(),
+                }),
             devices: self
                 .sys
                 .devices
@@ -1342,6 +1388,10 @@ impl App {
                     name: d.name.clone(),
                     connected: d.connected,
                     audio: d.audio,
+                    busy: match &self.sys.bt_busy {
+                        Some((name, word)) if *name == d.name => word,
+                        _ => "",
+                    },
                 })
                 .collect(),
             note: self.sys.note.clone(),
@@ -1455,8 +1505,12 @@ impl App {
         if self.page == page {
             return;
         }
+        if self.page == Page::WifiKey {
+            self.end_key();
+        }
         self.page = page;
         self.sys.note.clear();
+        self.sys.bt_busy = None;
         self.sys.power_armed = None;
         if page == Page::Battery {
             if let Some(system) = &self.system {
@@ -1584,7 +1638,17 @@ impl App {
             ControlHit::BluetoothList => self.set_page(Page::Bluetooth),
             ControlHit::Mute => self.toggle_mute(),
             ControlHit::Media(i) => self.media_button(i),
+            ControlHit::Field => {}
+            ControlHit::Reveal => {
+                if let Some(k) = &mut self.sys.key {
+                    k.show = !k.show;
+                }
+                self.push_controls();
+            }
+            ControlHit::Cancel => self.set_page(Page::Wifi),
+            ControlHit::Join => self.key_submit(),
             ControlHit::Back => self.set_page(match self.page {
+                Page::WifiKey => Page::Wifi,
                 Page::Output | Page::Input => Page::Sound,
                 _ => Page::Main,
             }),
@@ -1802,35 +1866,49 @@ impl App {
                 if let Some(system) = &self.system {
                     system.switch_device(&device, !device.connected);
                 }
-                self.sys.note = if device.connected {
-                    "Disconnecting\u{2026}".into()
+                let word = if device.connected {
+                    "Disconnecting\u{2026}"
                 } else {
-                    "Connecting\u{2026}".into()
+                    "Connecting\u{2026}"
                 };
+                self.sys.note.clear();
+                self.sys.bt_busy = Some((device.name.clone(), word));
                 self.push_controls();
             }
             ControlHit::Row(i) if self.page == Page::Wifi && i < MAX_ROWS => {
                 let Some(Networks::List(list)) = &self.sys.networks else {
                     return;
                 };
-                let Some(Network {
-                    connected, profile, ..
-                }) = list.get(i)
-                else {
+                let Some(network) = list.get(i).cloned() else {
                     return;
                 };
-                match (connected, profile) {
-                    (true, _) => {}
-                    (false, Some(profile)) => {
+                if network.connected || self.sys.wifi_busy.is_some() {
+                    return;
+                }
+                let joining = Some((network.name.clone(), "Connecting\u{2026}"));
+                match &network.profile {
+                    Some(profile) => {
                         if let Some(system) = &self.system {
                             system.connect_wifi(profile);
                         }
-                        self.sys.note = "Connecting\u{2026}".into();
+                        self.sys.note.clear();
+                        self.sys.wifi_busy = joining;
                         self.push_controls();
                     }
-                    // It needs a password: Windows' own network list asks
-                    // for it.
-                    (false, None) => open_uri("ms-availablenetworks:"),
+                    // New to this PC and it wants a password: ask for it.
+                    None if network.lock.asks_key() => self.begin_key(network),
+                    // New and open: join it.
+                    None if network.lock.joinable() => {
+                        if let Some(system) = &self.system {
+                            system.join_wifi(&network, None);
+                        }
+                        self.sys.note.clear();
+                        self.sys.wifi_busy = joining;
+                        self.push_controls();
+                    }
+                    // A sign-in of its own (work or school networks):
+                    // Windows' own network list handles those.
+                    None => open_uri("ms-availablenetworks:"),
                 }
             }
             ControlHit::Disconnect(i) => {
@@ -1839,10 +1917,19 @@ impl App {
                     Some(Networks::List(list)) if list.get(i).is_some_and(|n| n.connected)
                 );
                 if connected {
+                    if self.sys.wifi_busy.is_some() {
+                        return;
+                    }
                     if let Some(system) = &self.system {
                         system.disconnect_wifi();
                     }
-                    self.sys.note = "Disconnecting\u{2026}".into();
+                    self.sys.note.clear();
+                    self.sys.wifi_busy = match &self.sys.networks {
+                        Some(Networks::List(list)) => list
+                            .get(i)
+                            .map(|n| (n.name.clone(), "Disconnecting\u{2026}")),
+                        _ => None,
+                    };
                     self.push_controls();
                 } else {
                     self.control_clicked(ControlHit::Row(i));
@@ -1851,10 +1938,13 @@ impl App {
             // Windows offers no way to connect a paired device from an app.
             ControlHit::Row(_) => {}
             ControlHit::Footer => open_uri(match self.page {
-                Page::Wifi if self.sys.networks == Some(Networks::NeedsLocation) => {
+                Page::Wifi
+                    if self.sys.wifi_limited
+                        || self.sys.networks == Some(Networks::NeedsLocation) =>
+                {
                     "ms-settings:privacy-location"
                 }
-                Page::Wifi => "ms-settings:network-wifi",
+                Page::Wifi | Page::WifiKey => "ms-settings:network-wifi",
                 Page::Notifications => "ms-settings:notifications",
                 Page::Calendar => "ms-settings:dateandtime",
                 Page::Sound | Page::Output | Page::Input => "ms-settings:sound",
@@ -1866,8 +1956,138 @@ impl App {
         }
     }
 
+    /// Open the password page for a network and take the keyboard: the one
+    /// time a drop-down does (it gives it back when the page is left).
+    fn begin_key(&mut self, network: Network) {
+        let Some(hwnd) = self
+            .monitors
+            .iter()
+            .find(|m| m.control.visible)
+            .map(|m| m.control.hwnd)
+        else {
+            return;
+        };
+        // SAFETY: plain query.
+        let back_to = unsafe { GetForegroundWindow() };
+        self.sys.key = Some(KeyEntry {
+            network,
+            text: String::new(),
+            show: false,
+            busy: false,
+            error: String::new(),
+            back_to,
+        });
+        self.set_page(Page::WifiKey);
+        // The page must not close because the pointer wandered off while
+        // the user types.
+        let now = self.now();
+        self.signal(InteractionEvent::PinControl(true), now);
+        // SAFETY: our own window. Allowed because this process has just
+        // received the click ("the calling process received the last input
+        // event", SetForegroundWindow documentation).
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+        self.push_controls();
+    }
+
+    /// Leave the password page's state behind: the typed text is wiped,
+    /// the drop-down follows the pointer again and the keyboard goes back
+    /// to the window that had it. Does nothing when the page is not open.
+    fn end_key(&mut self) {
+        let Some(mut key) = self.sys.key.take() else {
+            return;
+        };
+        wipe(&mut key.text);
+        let ours = |hwnd: HWND| self.monitors.iter().any(|m| m.control.hwnd == hwnd);
+        // SAFETY: plain query and a request Windows may refuse.
+        unsafe {
+            if ours(GetForegroundWindow()) && !key.back_to.is_invalid() {
+                let _ = SetForegroundWindow(key.back_to);
+            }
+        }
+        let now = self.now();
+        self.signal(InteractionEvent::PinControl(false), now);
+    }
+
+    /// A character typed into the password page (`WM_CHAR`).
+    fn key_char(&mut self, code: u32) {
+        let Some(key) = &mut self.sys.key else {
+            return;
+        };
+        match code {
+            // Escape: back to the list.
+            27 => return self.set_page(Page::Wifi),
+            // Enter.
+            13 => return self.key_submit(),
+            _ if key.busy => return,
+            // Backspace; with Ctrl (127) the whole field.
+            8 => {
+                key.text.pop();
+            }
+            127 => wipe(&mut key.text),
+            // Ctrl+V.
+            22 => {
+                let mut pasted = clipboard_text();
+                let room = KEY_MAX.saturating_sub(key.text.chars().count());
+                key.text.extend(
+                    pasted
+                        .chars()
+                        .filter(|c| (' '..='~').contains(c))
+                        .take(room),
+                );
+                wipe(&mut pasted);
+            }
+            // Passwords are printable ASCII (the profile schema's rule).
+            32..=126 if key.text.chars().count() < KEY_MAX => {
+                key.text.push(char::from(code as u8));
+            }
+            _ => return,
+        }
+        key.error.clear();
+        self.push_controls();
+    }
+
+    /// "Connect" on the password page: hand the network and what was typed
+    /// to Windows.
+    fn key_submit(&mut self) {
+        let Some(key) = &mut self.sys.key else {
+            return;
+        };
+        if key.busy {
+            return;
+        }
+        if !key.network.lock.key_fits(&key.text) {
+            key.error = "A password has 8 to 63 characters".into();
+            return self.push_controls();
+        }
+        key.busy = true;
+        key.error.clear();
+        self.sys.wifi_busy = Some((key.network.name.clone(), "Connecting\u{2026}"));
+        if let Some(system) = &self.system {
+            system.join_wifi(&key.network, Some(key.text.clone()));
+        }
+        self.push_controls();
+    }
+
+    /// A drop-down window is no longer the active one: typing would go
+    /// elsewhere, so the password page goes back to the list.
+    fn key_lost(&mut self) {
+        if self.sys.key.is_none() {
+            return;
+        }
+        // SAFETY: plain query.
+        let front = unsafe { GetForegroundWindow() };
+        if !self.monitors.iter().any(|m| m.control.hwnd == front) {
+            self.set_page(Page::Wifi);
+        }
+    }
+
     /// Close the open drop-down after an action in it.
     fn close_panel(&mut self) {
+        // A pinned drop-down does not close: let go of the password page.
+        self.end_key();
         let now = self.now();
         self.signal(InteractionEvent::Close, now);
     }
@@ -1990,6 +2210,16 @@ impl App {
                 Event::WifiName(name) => {
                     self.sys.wifi_name = name;
                     self.sys.note.clear();
+                    // Leaving a network ends here; joining one ends with
+                    // Windows' own word on it (`WifiJoined`, `WifiFailed`).
+                    if self
+                        .sys
+                        .wifi_busy
+                        .as_ref()
+                        .is_some_and(|b| b.1.starts_with('D'))
+                    {
+                        self.sys.wifi_busy = None;
+                    }
                     controls = true;
                     // The list marks the connected network: refresh it.
                     if self.page == Page::Wifi {
@@ -2000,22 +2230,46 @@ impl App {
                     self.sys.networks = Some(list);
                     controls = true;
                 }
+                Event::WifiLimited(on) => {
+                    self.sys.wifi_limited = on;
+                    controls = true;
+                }
                 Event::WifiScanning(on) => {
                     self.sys.wifi_scanning = on;
                     controls = true;
                 }
+                Event::WifiJoined => {
+                    self.sys.note.clear();
+                    self.sys.wifi_busy = None;
+                    if self.sys.key.as_ref().is_some_and(|k| k.busy) {
+                        self.set_page(Page::Wifi);
+                    }
+                    controls = true;
+                }
                 Event::WifiFailed(why) => {
-                    self.sys.note = why.into();
+                    self.sys.wifi_busy = None;
+                    match &mut self.sys.key {
+                        // The password page says it under the field.
+                        Some(key) if key.busy => {
+                            key.busy = false;
+                            key.error = why.into();
+                        }
+                        _ => self.sys.note = why.into(),
+                    }
                     controls = true;
                 }
                 Event::DeviceFailed(why) => {
+                    self.sys.bt_busy = None;
                     self.sys.note = why.into();
                     self.push_controls();
                 }
                 Event::Devices(list) => {
                     // The answer to a "Connecting..." is the list itself.
-                    if self.page == Page::Bluetooth && self.sys.devices != list {
-                        self.sys.note.clear();
+                    if self.sys.devices != list {
+                        self.sys.bt_busy = None;
+                        if self.page == Page::Bluetooth {
+                            self.sys.note.clear();
+                        }
                     }
                     self.sys.devices = list;
                     controls = true;
@@ -2610,6 +2864,36 @@ impl App {
                 }
                 self.set_page(page);
             }
+            // Test instances only, and only with CREST_WIFI_TEST set, because
+            // these change the PC's connection: 0 leaves the connected
+            // network, 100 + n clicks row n of the Wi-Fi list.
+            11 if self.test_instance && std::env::var_os("CREST_WIFI_TEST").is_some() => {
+                let connected = match &self.sys.networks {
+                    Some(Networks::List(list)) => list.iter().position(|n| n.connected),
+                    _ => None,
+                };
+                match (value, connected) {
+                    (0, Some(row)) => self.control_clicked(ControlHit::Disconnect(row)),
+                    (v, _) if v >= 100 => self.control_clicked(ControlHit::Row((v - 100) as usize)),
+                    _ => {}
+                }
+            }
+            // Test instances only: open the password page for the first
+            // network that would ask for one (12), type a character (13).
+            // Nothing here presses "Connect".
+            12 if self.test_instance => {
+                let found = match &self.sys.networks {
+                    Some(Networks::List(list)) => list
+                        .iter()
+                        .find(|n| !n.connected && n.profile.is_none() && n.lock.asks_key())
+                        .cloned(),
+                    _ => None,
+                };
+                if let Some(network) = found {
+                    self.begin_key(network);
+                }
+            }
+            13 if self.test_instance && !matches!(value, 13) => self.key_char(value as u32),
             // Test instances only: a right click at a content point (as
             // command 7 takes it). It only opens or closes a row menu.
             10 if self.test_instance => {
@@ -2638,6 +2922,7 @@ impl App {
                         | ControlHit::Snip
                         | ControlHit::Dismiss(_)
                         | ControlHit::Disconnect(_)
+                        | ControlHit::Join
                         | ControlHit::Menu(_)
                         | ControlHit::Quick(Quick::Hotspot)
                         | ControlHit::Track(Slider::Brightness, _),
@@ -2957,8 +3242,63 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     if let Some(r) = pointer_messages(hwnd, msg, w, l) {
         return r;
     }
+    match msg {
+        // Only the password page ever has the keyboard.
+        WM_CHAR => {
+            with_app(|app| app.key_char(w.0 as u32));
+            return LRESULT(0);
+        }
+        // Not handled here: this can arrive inside a call the app itself
+        // made (taking or returning the keyboard).
+        WM_ACTIVATE if (w.0 & 0xFFFF) == 0 => {
+            // SAFETY: posting to our own window.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_ISLAND_KEYLOST, WPARAM(0), LPARAM(0));
+            }
+        }
+        WM_ISLAND_KEYLOST => {
+            with_app(App::key_lost);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
     // SAFETY: forwarding the unmodified message.
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+/// Overwrite a text that held a password, and empty it.
+fn wipe(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+/// The text on the clipboard, or nothing.
+/// <https://learn.microsoft.com/windows/win32/dataxchg/using-the-clipboard#pasting-information-from-the-clipboard>
+fn clipboard_text() -> String {
+    const CF_UNICODETEXT: u32 = 13;
+    let mut text = String::new();
+    // SAFETY: the clipboard is opened and closed here; the handle it
+    // returns stays the clipboard's and is only read while locked.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return text;
+        }
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+            let global = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let data = GlobalLock(global).cast::<u16>();
+            if !data.is_null() {
+                let mut len = 0;
+                while len < 4096 && *data.add(len) != 0 {
+                    len += 1;
+                }
+                text = String::from_utf16_lossy(std::slice::from_raw_parts(data, len));
+                let _ = GlobalUnlock(global);
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    text
 }
 
 fn register_class(hinstance: HINSTANCE, name: &str, proc: WNDPROC) -> Result<()> {
@@ -3107,6 +3447,10 @@ pub fn run(opts: Options) -> Result<i32> {
             quick: None,
             power_armed: None,
             wifi_scanning: false,
+            wifi_limited: false,
+            wifi_busy: None,
+            bt_busy: None,
+            key: None,
             notices: None,
             note: String::new(),
         },

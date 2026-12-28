@@ -93,6 +93,27 @@ pub struct NetworkRow {
     pub connected: bool,
     /// Windows already knows this network's password.
     pub known: bool,
+    /// What is being done with it right now ("Connecting..."); empty if
+    /// nothing.
+    pub busy: &'static str,
+}
+
+/// The page that asks for a network's password.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyView {
+    pub name: String,
+    /// 0..=100.
+    pub signal: u8,
+    /// How many characters have been typed.
+    pub typed: usize,
+    /// The characters themselves, only while the user has asked to see them.
+    pub shown: Option<String>,
+    /// What is typed can be a password for this network.
+    pub ready: bool,
+    /// The connection is being made.
+    pub busy: bool,
+    /// Why the last try did not work; empty if there was none.
+    pub error: String,
 }
 
 /// What the Wi-Fi list shows.
@@ -114,6 +135,9 @@ pub struct DeviceRow {
     pub connected: bool,
     /// An audio device: it gets a Connect / Disconnect button.
     pub audio: bool,
+    /// What is being done with it right now ("Connecting..."); empty if
+    /// nothing.
+    pub busy: &'static str,
 }
 
 /// The Sound page beyond the output volume.
@@ -169,6 +193,11 @@ pub struct ControlView {
     pub networks: NetworkList,
     /// A fresh look for networks is still running.
     pub wifi_searching: bool,
+    /// The rows are only the saved networks: Windows has not said which
+    /// networks are in range.
+    pub wifi_limited: bool,
+    /// The password page.
+    pub key: KeyView,
     pub devices: Vec<DeviceRow>,
     /// Microphone: `Some(muted)`, `None` without one.
     pub mic: Option<bool>,

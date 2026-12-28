@@ -77,6 +77,13 @@ const CLEAR: (f32, f32, f32, f32) = (K::OPEN_WIDTH - 20.0 - 78.0, 14.0, 78.0, 28
 pub const MAX_NOTICES: usize = 6;
 const FOOTER_Y: f32 = HEADER_H + ROW_H * MAX_ROWS as f32;
 const FOOTER_H: f32 = 40.0;
+/// Password page: the field (x, y, width, height), the width of its
+/// "Show" word, and the two buttons under it.
+const KEY_FIELD: (f32, f32, f32, f32) = (PAD, HEADER_H + 62.0, K::OPEN_WIDTH - PAD * 2.0, 40.0);
+const KEY_SHOW_W: f32 = 56.0;
+const KEY_BTN_Y: f32 = KEY_FIELD.1 + KEY_FIELD.3 + 38.0;
+const KEY_BTN_H: f32 = 34.0;
+const KEY_BTN_W: f32 = (K::OPEN_WIDTH - PAD * 2.0 - 8.0) / 2.0;
 /// The "Disconnect" pill on the connected network: (left, width, height).
 const DISCONNECT: (f32, f32, f32) = (K::OPEN_WIDTH - PAD - 92.0, 86.0, 24.0);
 // Sound and battery pages.
@@ -240,6 +247,8 @@ pub enum Page {
     #[default]
     Main,
     Wifi,
+    /// Wi-Fi: type the password of a network joined for the first time.
+    WifiKey,
     Bluetooth,
     Notifications,
     Calendar,
@@ -297,6 +306,11 @@ pub enum ControlHit {
     Dismiss(usize),
     /// Wi-Fi list: the "Disconnect" pill at the right of a row.
     Disconnect(usize),
+    /// Password page: the field, "Show" / "Hide", "Cancel", "Connect".
+    Field,
+    Reveal,
+    Cancel,
+    Join,
     /// Background apps: an item of the open row menu (see [`APP_MENU`]).
     Menu(usize),
     /// Calendar: show the month this many months away.
@@ -457,6 +471,25 @@ pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
     if page != Page::Main {
         if within(0.0, 0.0, 170.0, HEADER_H) {
             return Some(ControlHit::Back);
+        }
+        if page == Page::WifiKey {
+            let (fx, fy, fw, fh) = KEY_FIELD;
+            if within(fx + fw - KEY_SHOW_W, fy, KEY_SHOW_W, fh) {
+                return Some(ControlHit::Reveal);
+            }
+            if within(fx, fy, fw, fh) {
+                return Some(ControlHit::Field);
+            }
+            if within(PAD, KEY_BTN_Y, KEY_BTN_W, KEY_BTN_H) {
+                return Some(ControlHit::Cancel);
+            }
+            if within(PAD + KEY_BTN_W + 8.0, KEY_BTN_Y, KEY_BTN_W, KEY_BTN_H) {
+                return Some(ControlHit::Join);
+            }
+            if within(0.0, FOOTER_Y, K::OPEN_WIDTH, FOOTER_H) {
+                return Some(ControlHit::Footer);
+            }
+            return None;
         }
         // Only pages that have a switch (or "Clear all") there.
         if matches!(page, Page::Wifi | Page::Bluetooth | Page::Notifications)
@@ -643,6 +676,23 @@ pub fn hover_rect(page: Page, hit: ControlHit, rows: usize) -> Option<(f32, f32,
             wide,
             ROW_H - 4.0,
             11.0,
+        ),
+        (Page::WifiKey, ControlHit::Reveal) => (
+            KEY_FIELD.0 + KEY_FIELD.2 - KEY_SHOW_W + 2.0,
+            KEY_FIELD.1 + 5.0,
+            KEY_SHOW_W - 7.0,
+            KEY_FIELD.3 - 10.0,
+            10.0,
+        ),
+        (Page::WifiKey, ControlHit::Cancel) => {
+            (PAD, KEY_BTN_Y, KEY_BTN_W, KEY_BTN_H, KEY_BTN_H * 0.5)
+        }
+        (Page::WifiKey, ControlHit::Join) => (
+            PAD + KEY_BTN_W + 8.0,
+            KEY_BTN_Y,
+            KEY_BTN_W,
+            KEY_BTN_H,
+            KEY_BTN_H * 0.5,
         ),
         (_, ControlHit::Footer) => (PAD, FOOTER_Y + 5.0, wide, 30.0, 10.0),
         _ => return None,
@@ -1368,6 +1418,89 @@ fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
         note()?;
         return footer("Task Manager\u{2026}");
     }
+    if page == Page::WifiKey {
+        let k = &s.key;
+        p.text("Enter password", 42.0, 17.0, HEAD, 220.0, t.text)?;
+        let cy = HEADER_H + 26.0;
+        signal_bars(p, PAD + 10.0, cy, k.signal, t);
+        p.text(&k.name, PAD + 38.0, cy - 9.5, ROW, wide - 40.0, t.text)?;
+        let (fx, fy, fw, fh) = KEY_FIELD;
+        p.fill_round_rect(fx, fy, fw, fh, 12.0, t.text.with_alpha(0.08));
+        p.stroke_round_rect(fx, fy, fw, fh, 12.0, 1.5, t.accent.with_alpha(0.85));
+        let mid = fy + fh * 0.5;
+        let room = fw - KEY_SHOW_W - 26.0;
+        let left = fx + 14.0;
+        // Where the typing mark stands: after what is typed.
+        let mut caret = left;
+        if k.typed == 0 {
+            p.text("Password", left + 6.0, mid - 9.5, ROW, room, t.text_dim)?;
+        } else if let Some(text) = &k.shown {
+            // The end of a long password stays in view.
+            let mut tail = text.as_str();
+            let mut width = p.measure(tail, ROW)?.0;
+            while width > room && !tail.is_empty() {
+                let cut = tail.chars().next().map_or(1, char::len_utf8);
+                tail = &tail[cut..];
+                width = p.measure(tail, ROW)?.0;
+            }
+            p.text(tail, left, mid - 9.5, ROW, f32::INFINITY, t.text)?;
+            caret = left + width + 2.0;
+        } else {
+            let step = 10.0;
+            let fit = ((room / step) as usize).max(1);
+            let dots = k.typed.min(fit);
+            for i in 0..dots {
+                p.fill_circle(left + 4.0 + step * i as f32, mid, 3.2, t.text);
+            }
+            caret = left + step * dots as f32 + 2.0;
+        }
+        if !k.busy {
+            p.fill_round_rect(caret, mid - 9.0, 1.5, 18.0, 0.75, t.accent);
+        }
+        let word = if k.shown.is_some() { "Hide" } else { "Show" };
+        let (tw, th) = p.measure(word, SMALL)?;
+        p.text(
+            word,
+            fx + fw - KEY_SHOW_W + (KEY_SHOW_W - 5.0 - tw) * 0.5,
+            mid - th * 0.5,
+            SMALL,
+            f32::INFINITY,
+            t.text_dim,
+        )?;
+        // One line under the field: what is going on, or what went wrong.
+        let (line, ink) = if k.busy {
+            ("Connecting\u{2026}", t.accent)
+        } else if !k.error.is_empty() {
+            (k.error.as_str(), crate::theme::Rgba::rgb(0xFF6B6B))
+        } else {
+            ("Press Enter to connect, Esc to go back", t.text_dim)
+        };
+        p.text(line, fx + 6.0, fy + fh + 10.0, SMALL, fw - 12.0, ink)?;
+        let buttons = [
+            ("Cancel", PAD, t.text.with_alpha(0.12), t.text),
+            (
+                "Connect",
+                PAD + KEY_BTN_W + 8.0,
+                t.accent
+                    .with_alpha(if k.ready && !k.busy { 0.85 } else { 0.25 }),
+                t.text
+                    .with_alpha(if k.ready && !k.busy { 1.0 } else { 0.55 }),
+            ),
+        ];
+        for (label, x, fill, ink) in buttons {
+            p.fill_round_rect(x, KEY_BTN_Y, KEY_BTN_W, KEY_BTN_H, KEY_BTN_H * 0.5, fill);
+            let (tw, th) = p.measure(label, ROW)?;
+            p.text(
+                label,
+                x + (KEY_BTN_W - tw) * 0.5,
+                KEY_BTN_Y + (KEY_BTN_H - th) * 0.5,
+                ROW,
+                f32::INFINITY,
+                ink,
+            )?;
+        }
+        return footer("Wi-Fi settings\u{2026}");
+    }
     let wifi = page == Page::Wifi;
     let (title, toggle) = if wifi {
         ("Wi-Fi", s.wifi)
@@ -1421,7 +1554,26 @@ fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
             NetworkList::Rows(rows) => {
                 // The first rows are what Windows already knew: say so
                 // while the fresh look is still running.
-                if s.wifi_searching && rows.len() < MAX_ROWS {
+                if s.wifi_limited && rows.len() + 1 < MAX_ROWS {
+                    let y = HEADER_H + ROW_H * rows.len() as f32 + 10.0;
+                    p.text(
+                        "Saved networks only. To see what is in range,",
+                        PAD + 12.0,
+                        y,
+                        SMALL,
+                        wide,
+                        t.text_dim,
+                    )?;
+                    p.text(
+                        "let Crest Island use location in Windows.",
+                        PAD + 12.0,
+                        y + 16.0,
+                        SMALL,
+                        wide,
+                        t.text_dim,
+                    )?;
+                    foot = "Open location settings\u{2026}";
+                } else if s.wifi_searching && rows.len() < MAX_ROWS {
                     let y = HEADER_H + ROW_H * rows.len() as f32 + 10.0;
                     let text = "Looking for more networks\u{2026}";
                     p.text(text, PAD + 12.0, y, SMALL, 260.0, t.text_dim)?;
@@ -1438,16 +1590,35 @@ fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
                             t.accent.with_alpha(0.14),
                         );
                     }
-                    signal_bars(p, PAD + 10.0, cy, n.signal, t);
+                    if s.wifi_limited {
+                        // The signal is not known.
+                        p.icon(glyph::WIFI, PAD + 19.0, cy, 13.0, t.text_dim)?;
+                    } else {
+                        signal_bars(p, PAD + 10.0, cy, n.signal, t);
+                    }
                     let ink = if n.known || n.connected {
                         t.text
                     } else {
                         t.text.with_alpha(0.72)
                     };
-                    let room = if n.connected { 140.0 } else { 80.0 };
+                    let room = if n.connected || !n.busy.is_empty() {
+                        140.0
+                    } else {
+                        80.0
+                    };
                     p.text(&n.name, PAD + 38.0, cy - 9.5, ROW, wide - room, ink)?;
                     let right = K::OPEN_WIDTH - PAD - 16.0;
-                    if n.connected {
+                    if !n.busy.is_empty() {
+                        let (tw, th) = p.measure(n.busy, SMALL)?;
+                        p.text(
+                            n.busy,
+                            K::OPEN_WIDTH - PAD - 10.0 - tw,
+                            cy - th * 0.5,
+                            SMALL,
+                            f32::INFINITY,
+                            t.accent,
+                        )?;
+                    } else if n.connected {
                         let (x, w, h) = DISCONNECT;
                         p.fill_round_rect(x, cy - h * 0.5, w, h, h * 0.5, t.text.with_alpha(0.12));
                         let (tw, th) = p.measure("Disconnect", SMALL)?;
@@ -1475,6 +1646,18 @@ fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
             p.fill_circle(PAD + 18.0, cy, 12.0, ink.with_alpha(alpha));
             p.icon(glyph::BLUETOOTH, PAD + 18.0, cy, 12.0, ink)?;
             p.text(&d.name, PAD + 38.0, cy - 9.5, ROW, wide - 120.0, t.text)?;
+            if !d.busy.is_empty() {
+                let (tw, th) = p.measure(d.busy, SMALL)?;
+                p.text(
+                    d.busy,
+                    K::OPEN_WIDTH - PAD - 10.0 - tw,
+                    cy - th * 0.5,
+                    SMALL,
+                    f32::INFINITY,
+                    t.accent,
+                )?;
+                continue;
+            }
             if d.audio {
                 // The Wi-Fi list's pill, in the same place: an audio
                 // device can be asked to connect or disconnect.
@@ -1970,6 +2153,8 @@ impl ControlScene {
                 || before.bluetooth != view.bluetooth
                 || before.networks != view.networks
                 || before.wifi_searching != view.wifi_searching
+                || before.wifi_limited != view.wifi_limited
+                || before.key != view.key
                 || before.devices != view.devices
                 || before.notices != view.notices
                 || before.apps != view.apps
@@ -2146,7 +2331,7 @@ impl ControlScene {
                 Page::Output => s.sound.outputs.len().min(MAX_ROWS),
                 Page::Input => s.sound.inputs.len().min(MAX_ROWS),
                 Page::Apps => s.apps.len().min(MAX_ROWS),
-                Page::Calendar | Page::Battery => 0,
+                Page::Calendar | Page::Battery | Page::WifiKey => 0,
             }
         };
         let rect = hit.and_then(|h| hover_rect(self.page.get(), h, rows));
@@ -2466,6 +2651,21 @@ mod tests {
         );
         // Main-page controls are not there on a list page.
         assert_ne!(at(Page::Wifi, 40.0, 40.0), Some(ControlHit::WifiToggle));
+        // The password page: field, "Show", the two buttons, back, footer.
+        let (fx, fy, fw, fh) = KEY_FIELD;
+        let key = |x: f32, y: f32| at(Page::WifiKey, x, y);
+        assert_eq!(key(fx + 30.0, fy + fh * 0.5), Some(ControlHit::Field));
+        assert_eq!(key(fx + fw - 20.0, fy + fh * 0.5), Some(ControlHit::Reveal));
+        assert_eq!(key(PAD + 20.0, KEY_BTN_Y + 10.0), Some(ControlHit::Cancel));
+        assert_eq!(
+            key(PAD + KEY_BTN_W + 30.0, KEY_BTN_Y + 10.0),
+            Some(ControlHit::Join)
+        );
+        assert_eq!(key(30.0, 26.0), Some(ControlHit::Back));
+        assert_eq!(key(100.0, FOOTER_Y + 10.0), Some(ControlHit::Footer));
+        // No row and no switch there: a stray click does nothing.
+        assert_eq!(key(100.0, KEY_BTN_Y + KEY_BTN_H + 40.0), None);
+        assert_eq!(key(SWITCH_X + 20.0, 26.0), None);
     }
 
     #[test]

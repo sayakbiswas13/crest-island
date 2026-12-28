@@ -76,7 +76,8 @@ deleted afterwards.
     End task and Show in folder (right click a row, or its "more" button).
   - **Bluetooth**: paired devices; connect or disconnect headphones, earbuds
     and speakers with one click.
-  - **Wi-Fi**: networks in range; join one that has a saved profile; disconnect.
+  - **Wi-Fi**: networks in range; join a saved one with a click, or a new one
+    by typing its password in the drop-down; disconnect.
   - **Sound**: output and microphone level, mute, a volume per app, and
     switching the default output or microphone.
   - **Battery**: charge, time left, power mode (efficiency / balanced /
@@ -187,7 +188,9 @@ use. A few things do not, and may stop working after a Windows update:
   connected or disconnected from the list; phones, watches, mice and keyboards
   are listed only.
 - No Dark Mode, Focus or sharing tiles (no documented API).
-- A Wi-Fi network that needs a password opens Windows' own network list.
+- A Wi-Fi network with a sign-in of its own (work or school networks) opens
+  Windows' own network list. The password field takes typing, Backspace and
+  paste at its end; there is no cursor movement inside it.
 - Not built yet: settings, tray icon for the bar itself, album art, timers,
   hiding for fullscreen apps on every code path, a signed installer.
 - Measured on the development PC (release build): about 340 ms from launch to

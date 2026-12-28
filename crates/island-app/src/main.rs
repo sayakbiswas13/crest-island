@@ -120,6 +120,15 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         return Ok(0);
     }
+    // What the Wi-Fi service answers. `--wifi-probe cycle` also leaves the
+    // connected network and joins it again (offline for a few seconds);
+    // `--wifi-probe profiles` saves and removes a made-up profile of each kind.
+    if let Some(mode) = value(args, "--wifi-probe") {
+        for line in island_system::probe_wifi(mode == "cycle", mode == "profiles") {
+            println!("{line}");
+        }
+        return Ok(0);
+    }
     if flag(args, "--system-exercise") {
         return Ok(system_exercise());
     }
@@ -242,6 +251,7 @@ fn system_probe(seconds: f64, scan_wifi: bool) -> i32 {
                     if q.energy_saver { "on" } else { "off" }
                 ),
                 Event::WifiScanning(on) => println!("{at:7.0} ms  WifiScanning: {on}"),
+                Event::WifiLimited(on) => println!("{at:7.0} ms  WifiLimited: {on}"),
                 Event::QuickFailed(why) => println!("{at:7.0} ms  QuickFailed: {why}"),
                 Event::SoundFailed(why) => println!("{at:7.0} ms  SoundFailed: {why}"),
                 // Counts only: device and app names are the user's.
