@@ -558,6 +558,35 @@ pub(crate) fn tidy(mut all: Vec<Network>) -> Vec<Network> {
     out
 }
 
+/// How long a network stays listed after Windows stops naming it.
+const REMEMBER: Duration = Duration::from_secs(25);
+/// How long after a connection changes the list is asked for again.
+const LOOK_AGAIN: Duration = Duration::from_secs(3);
+/// A list asked for this recently means the page is probably still open.
+const PAGE_RECENT: Duration = Duration::from_secs(90);
+
+/// While a connection is being made or dropped Windows names only the
+/// network concerned (seen on this PC: one network where there had been
+/// seven a moment before). So a network seen within `keep` stays listed,
+/// after the ones Windows does name. `seen` is brought up to date.
+pub(crate) fn remembered(
+    fresh: Vec<Network>,
+    seen: &mut Vec<(Network, Instant)>,
+    now: Instant,
+    keep: Duration,
+) -> Vec<Network> {
+    seen.retain(|(old, at)| {
+        now.duration_since(*at) <= keep && !fresh.iter().any(|n| n.name == old.name)
+    });
+    let mut rows = fresh.clone();
+    rows.extend(seen.iter().map(|(old, _)| Network {
+        connected: false,
+        ..old.clone()
+    }));
+    seen.extend(fresh.into_iter().map(|n| (n, now)));
+    tidy(rows)
+}
+
 pub(crate) fn start(out: Out) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
@@ -595,6 +624,14 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                 rows
             })
         };
+        // Networks lately in range, and when each was last named.
+        let mut seen: Vec<(Network, Instant)> = Vec::new();
+        // The list on screen is the saved networks only.
+        let mut limited = false;
+        // When the page last asked for the list.
+        let mut page_asked: Option<Instant> = None;
+        // When to ask for the list again by itself.
+        let mut again: Option<Instant> = None;
         // The network this PC was last on.
         let mut last = name.clone();
         // The answer to a connection that did not happen.
@@ -616,7 +653,8 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                 .as_ref()
                 .map(|p| CONNECT_WAIT.saturating_sub(p.since.elapsed()));
             let list_left = asked.map(|a| LIST_WAIT.saturating_sub(a.elapsed()));
-            let wait = [scan_left, join_left, list_left]
+            let again_left = again.map(|a| a.saturating_duration_since(Instant::now()));
+            let wait = [scan_left, join_left, list_left, again_left]
                 .into_iter()
                 .flatten()
                 .min();
@@ -632,10 +670,17 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                                 failed(&wlan, p);
                             }
                         }
+                        if again.is_some_and(|a| a <= Instant::now()) {
+                            again = None;
+                            if !looking && looker.send(Look::Fresh).is_ok() {
+                                looking = true;
+                            }
+                        }
                         if asked.is_some_and(|a| a.elapsed() >= LIST_WAIT) {
                             asked = None;
                             let rows = stand_in(&wlan, &last);
                             if !rows.is_empty() {
+                                limited = true;
                                 out.send(Event::WifiLimited(true));
                                 out.send(Event::Networks(Networks::List(rows)));
                             }
@@ -662,10 +707,18 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                         out.send(Event::Networks(Networks::Unavailable));
                         continue;
                     }
+                    page_asked = Some(Instant::now());
                     if looking {
-                        // Still waiting on Windows: the stand-in, afresh.
-                        let rows = stand_in(&wlan, &last);
+                        // Still waiting on Windows. If it has been keeping
+                        // the list back, the stand-in afresh; otherwise
+                        // the list on screen stands until the answer.
+                        let rows = if limited {
+                            stand_in(&wlan, &last)
+                        } else {
+                            Vec::new()
+                        };
                         if !rows.is_empty() {
+                            limited = true;
                             out.send(Event::WifiLimited(true));
                             out.send(Event::Networks(Networks::List(rows)));
                         }
@@ -683,9 +736,20 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                         Vec::new()
                     };
                     if rows.is_empty() {
+                        limited = false;
                         out.send(Event::WifiLimited(false));
+                        let list = match list {
+                            Networks::List(fresh) => Networks::List(remembered(
+                                fresh,
+                                &mut seen,
+                                Instant::now(),
+                                REMEMBER,
+                            )),
+                            other => other,
+                        };
                         out.send(Event::Networks(list));
                     } else {
+                        limited = true;
                         out.send(Event::WifiLimited(true));
                         out.send(Event::Networks(Networks::List(rows)));
                     }
@@ -764,6 +828,9 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                     }
                 }
                 Cmd::Done(reason) => {
+                    if page_asked.is_some_and(|a| a.elapsed() < PAGE_RECENT) {
+                        again = Some(Instant::now() + LOOK_AGAIN);
+                    }
                     if let Some(p) = pending.take() {
                         if reason == WLAN_REASON_CODE_SUCCESS {
                             out.send(Event::WifiJoined);
@@ -783,6 +850,9 @@ pub(crate) fn start(out: Out) -> Sender<Cmd> {
                 Cmd::Changed => {
                     let now = connected_name();
                     if now != name {
+                        if page_asked.is_some_and(|a| a.elapsed() < PAGE_RECENT) {
+                            again = Some(Instant::now() + LOOK_AGAIN);
+                        }
                         name = now;
                         if name.is_some() {
                             last = name.clone();
@@ -938,6 +1008,39 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["Home", "Office", "Cafe", "Far"]);
         assert!(rows[0].connected && rows[0].profile.is_some());
+    }
+
+    #[test]
+    fn networks_stay_listed_while_windows_names_only_the_one_being_joined() {
+        let t0 = Instant::now();
+        let mut seen = Vec::new();
+        let full = vec![
+            net("Home", 60, true, true),
+            net("Cafe", 90, false, false),
+            net("Office", 40, false, true),
+        ];
+        let rows = remembered(full, &mut seen, t0, Duration::from_secs(25));
+        assert_eq!(rows.len(), 3);
+        // Joining Office: Windows names only that one for a while.
+        let during = vec![net("Office", 40, true, true)];
+        let rows = remembered(
+            during.clone(),
+            &mut seen,
+            t0 + Duration::from_secs(2),
+            Duration::from_secs(25),
+        );
+        let names: Vec<&str> = rows.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Office", "Home", "Cafe"]);
+        // Only the one Windows calls connected is shown as connected.
+        assert_eq!(rows.iter().filter(|n| n.connected).count(), 1);
+        // A network not named for longer than that has gone.
+        let rows = remembered(
+            during,
+            &mut seen,
+            t0 + Duration::from_secs(40),
+            Duration::from_secs(25),
+        );
+        assert_eq!(rows.len(), 1);
     }
 
     #[test]

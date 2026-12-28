@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/island-core", "crates/island-system", "crates/island-render", "crates/island-app"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 publish = false
 
