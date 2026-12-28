@@ -64,7 +64,7 @@ impl Theme {
         edge: Rgba::rgb(0x34343A),
         accent: Rgba::rgb(0x63E6BE),
         text: Rgba::rgb(0xF4F4F6),
-        text_dim: Rgba::rgb(0x9A9AA3),
+        text_dim: Rgba::rgb(0xBEBEC8),
         shadow_opacity: 0.42,
         font_family: "Segoe UI Variable Text",
     };

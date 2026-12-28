@@ -105,6 +105,10 @@ const TIMER_POINTER: usize = 6;
 const POINTER_SETTLE_MS: u32 = 12;
 /// Advances the media position once a second, only while its panel is open.
 const TIMER_MEDIA: usize = 7;
+/// Fires once, a while after the last motion ended: the bar then hands its
+/// idle memory back to Windows (`give_back_idle_memory`).
+const TIMER_REST: usize = 8;
+const REST_AFTER_MS: u32 = 10_000;
 
 /// "TaskbarCreated": broadcast by Explorer when it (re)starts, at which point
 /// it has forgotten every appbar.
@@ -391,6 +395,22 @@ fn mode_from_index(i: isize) -> Mode {
 
 pub fn mode_index(m: Mode) -> isize {
     Mode::ALL.iter().position(|x| *x == m).unwrap_or(0) as isize
+}
+
+/// Hand this process's idle memory back to Windows: every page it is not
+/// using right now leaves its working set and comes back, unchanged, when
+/// next touched. Documented for `SetProcessWorkingSetSize` with both sizes
+/// `(SIZE_T)-1`. Private bytes do not change; the memory in use does.
+/// `CREST_NO_REST=1` turns it off, for comparing.
+pub fn give_back_idle_memory() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    if std::env::var_os("CREST_NO_REST").is_some() {
+        return;
+    }
+    // SAFETY: the pseudo-handle of this process; no pointers.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 /// (working set, private bytes) of this process.
@@ -1321,6 +1341,7 @@ impl App {
                 .map(|d| DeviceRow {
                     name: d.name.clone(),
                     connected: d.connected,
+                    audio: d.audio,
                 })
                 .collect(),
             note: self.sys.note.clone(),
@@ -1765,6 +1786,29 @@ impl App {
                 self.toggle_radio(usize::from(self.page == Page::Bluetooth))
             }
             ControlHit::Switch => {}
+            // A paired audio device: its button connects or disconnects it;
+            // the row itself only connects (a stray click must not cut the
+            // sound off). Other devices have nothing to ask.
+            ControlHit::Row(i) | ControlHit::Disconnect(i)
+                if self.page == Page::Bluetooth && i < MAX_ROWS =>
+            {
+                let button = matches!(hit, ControlHit::Disconnect(_));
+                let Some(device) = self.sys.devices.get(i).filter(|d| d.audio).cloned() else {
+                    return;
+                };
+                if device.connected && !button {
+                    return;
+                }
+                if let Some(system) = &self.system {
+                    system.switch_device(&device, !device.connected);
+                }
+                self.sys.note = if device.connected {
+                    "Disconnecting\u{2026}".into()
+                } else {
+                    "Connecting\u{2026}".into()
+                };
+                self.push_controls();
+            }
             ControlHit::Row(i) if self.page == Page::Wifi && i < MAX_ROWS => {
                 let Some(Networks::List(list)) = &self.sys.networks else {
                     return;
@@ -1964,7 +2008,15 @@ impl App {
                     self.sys.note = why.into();
                     controls = true;
                 }
+                Event::DeviceFailed(why) => {
+                    self.sys.note = why.into();
+                    self.push_controls();
+                }
                 Event::Devices(list) => {
+                    // The answer to a "Connecting..." is the list itself.
+                    if self.page == Page::Bluetooth && self.sys.devices != list {
+                        self.sys.note.clear();
+                    }
                     self.sys.devices = list;
                     controls = true;
                 }
@@ -2192,6 +2244,10 @@ impl App {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
             }
             self.close_idle_popups();
+            // SAFETY: timer on our own window; set again, it starts over.
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_REST, REST_AFTER_MS, None);
+            }
             if self.stress.is_none() {
                 self.frames.set_active(false);
             }
@@ -2736,8 +2792,41 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                         app.goto(to);
                     }
                 }
-                TIMER_CLOCK => app.update_clock(),
+                TIMER_CLOCK => {
+                    app.update_clock();
+                    // The minute's tick is the one moment a resting bar is
+                    // awake anyway. Whatever came back into use since the
+                    // last rest without any motion (a display plugged in, a
+                    // notice from the system) is handed back here, so the
+                    // rest holds for as long as the bar is left alone.
+                    if !app.anim_timer
+                        && app.interaction.panel() == Panel::None
+                        && app.stress.is_none()
+                    {
+                        give_back_idle_memory();
+                    }
+                }
                 TIMER_MEDIA => app.push_media(),
+                TIMER_REST => {
+                    // SAFETY: one-shot timer on our own window.
+                    unsafe {
+                        let _ = KillTimer(Some(app.hwnd), TIMER_REST);
+                    }
+                    if std::env::var_os("CREST_TRACE").is_some() {
+                        eprintln!(
+                            "trace  at rest   {:5.1} MB private",
+                            memory_usage().1 as f64 / 1_048_576.0
+                        );
+                    }
+                    // Only with nothing open and nothing moving: an open
+                    // page is in use, and closing it starts this again.
+                    if !app.anim_timer
+                        && app.interaction.panel() == Panel::None
+                        && app.stress.is_none()
+                    {
+                        give_back_idle_memory();
+                    }
+                }
                 TIMER_POINTER => {
                     // SAFETY: one-shot timer on our own window.
                     unsafe {
@@ -2899,8 +2988,9 @@ pub fn run(opts: Options) -> Result<i32> {
     let mark = move |what: &str| {
         if trace {
             eprintln!(
-                "trace {:6.1} ms  {what}",
-                t0.elapsed().as_secs_f64() * 1000.0
+                "trace {:6.1} ms  {:5.1} MB private  {what}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                memory_usage().1 as f64 / 1_048_576.0
             );
         }
     };
@@ -3085,6 +3175,11 @@ pub fn run(opts: Options) -> Result<i32> {
             s.until = Some(clock.now() + seconds);
             s.report = opts.report.clone();
         }
+    }
+    // The first rest comes once start-up has settled.
+    // SAFETY: timer on our own window.
+    unsafe {
+        SetTimer(Some(app.hwnd), TIMER_REST, REST_AFTER_MS, None);
     }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 

@@ -481,7 +481,7 @@ pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
         }
         let row = ((cy - HEADER_H) / ROW_H) as usize;
         let pill = match page {
-            Page::Wifi => cx >= DISCONNECT.0 - 4.0,
+            Page::Wifi | Page::Bluetooth => cx >= DISCONNECT.0 - 4.0,
             Page::Apps => cx >= K::OPEN_WIDTH - PAD - MORE_W - 4.0,
             _ => false,
         };
@@ -1475,6 +1475,28 @@ fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
             p.fill_circle(PAD + 18.0, cy, 12.0, ink.with_alpha(alpha));
             p.icon(glyph::BLUETOOTH, PAD + 18.0, cy, 12.0, ink)?;
             p.text(&d.name, PAD + 38.0, cy - 9.5, ROW, wide - 120.0, t.text)?;
+            if d.audio {
+                // The Wi-Fi list's pill, in the same place: an audio
+                // device can be asked to connect or disconnect.
+                let word = if d.connected { "Disconnect" } else { "Connect" };
+                let (x, w, h) = DISCONNECT;
+                let fill = if d.connected {
+                    t.text.with_alpha(0.12)
+                } else {
+                    t.accent.with_alpha(0.22)
+                };
+                p.fill_round_rect(x, cy - h * 0.5, w, h, h * 0.5, fill);
+                let (tw, th) = p.measure(word, SMALL)?;
+                p.text(
+                    word,
+                    x + (w - tw) * 0.5,
+                    cy - th * 0.5,
+                    SMALL,
+                    f32::INFINITY,
+                    t.text,
+                )?;
+                continue;
+            }
             let state = if d.connected {
                 "Connected"
             } else {
@@ -1635,50 +1657,57 @@ impl ControlScene {
             list_layer: 0,
         };
 
-        let body = scene.c.CreateShapeVisual()?;
-        body.SetSize(size)?;
-        let shape = scene
-            .c
-            .CreateSpriteShapeWithGeometry(&scene.geometry(0.0)?)?;
-        shape.SetFillBrush(&scene.c.CreateColorBrushWithColor(color(t.surface))?)?;
-        body.Shapes()?.Append(&shape)?;
-        // Soft shadow: stacked, slightly larger outlines, each very faint.
-        // Plain shapes only. A LayerVisual with a DropShadow misdrew over
-        // another composition-hosted window whenever something inside the
-        // drop-down animated (see-through body, then black patches; seen on
-        // screen).
-        let shade = scene.c.CreateShapeVisual()?;
-        shade.SetSize(size)?;
-        shade.SetOffset(Vector3 {
-            x: 0.0,
-            y: 5.0,
-            z: 0.0,
-        })?;
-        const RINGS: u8 = 8;
-        for ring in (1..=RINGS).rev() {
-            let outline = scene
+        // Glass: the blur and the veil, cut to the outline, with no shadow
+        // and no edge line (the look of the dock). Solid otherwise.
+        if crate::glass::enabled() {
+            let glass = crate::glass::body(&scene.c, size, &scene.geometry(0.0)?)?;
+            panel.Children()?.InsertAtTop(&glass)?;
+        } else {
+            let body = scene.c.CreateShapeVisual()?;
+            body.SetSize(size)?;
+            let shape = scene
                 .c
-                .CreateSpriteShapeWithGeometry(&scene.geometry(-2.0 * f32::from(ring))?)?;
-            outline.SetFillBrush(&scene.c.CreateColorBrushWithColor(Color {
-                A: (255.0 * t.shadow_opacity / f32::from(RINGS) * 0.9) as u8,
-                R: 0,
-                G: 0,
-                B: 0,
-            })?)?;
-            shade.Shapes()?.Append(&outline)?;
-        }
-        panel.Children()?.InsertAtTop(&shade)?;
-        panel.Children()?.InsertAtTop(&body)?;
+                .CreateSpriteShapeWithGeometry(&scene.geometry(0.0)?)?;
+            shape.SetFillBrush(&scene.c.CreateColorBrushWithColor(color(t.surface))?)?;
+            body.Shapes()?.Append(&shape)?;
+            // Soft shadow: stacked, slightly larger outlines, each very faint.
+            // Plain shapes only. A LayerVisual with a DropShadow misdrew over
+            // another composition-hosted window whenever something inside the
+            // drop-down animated (see-through body, then black patches; seen on
+            // screen).
+            let shade = scene.c.CreateShapeVisual()?;
+            shade.SetSize(size)?;
+            shade.SetOffset(Vector3 {
+                x: 0.0,
+                y: 5.0,
+                z: 0.0,
+            })?;
+            const RINGS: u8 = 8;
+            for ring in (1..=RINGS).rev() {
+                let outline = scene
+                    .c
+                    .CreateSpriteShapeWithGeometry(&scene.geometry(-2.0 * f32::from(ring))?)?;
+                outline.SetFillBrush(&scene.c.CreateColorBrushWithColor(Color {
+                    A: (255.0 * t.shadow_opacity / f32::from(RINGS) * 0.9) as u8,
+                    R: 0,
+                    G: 0,
+                    B: 0,
+                })?)?;
+                shade.Shapes()?.Append(&outline)?;
+            }
+            panel.Children()?.InsertAtTop(&shade)?;
+            panel.Children()?.InsertAtTop(&body)?;
 
-        let edge = scene.c.CreateShapeVisual()?;
-        edge.SetSize(size)?;
-        let stroke = scene
-            .c
-            .CreateSpriteShapeWithGeometry(&scene.geometry(0.5)?)?;
-        stroke.SetStrokeBrush(&scene.c.CreateColorBrushWithColor(color(t.edge))?)?;
-        stroke.SetStrokeThickness(1.0)?;
-        edge.Shapes()?.Append(&stroke)?;
-        panel.Children()?.InsertAtTop(&edge)?;
+            let edge = scene.c.CreateShapeVisual()?;
+            edge.SetSize(size)?;
+            let stroke = scene
+                .c
+                .CreateSpriteShapeWithGeometry(&scene.geometry(0.5)?)?;
+            stroke.SetStrokeBrush(&scene.c.CreateColorBrushWithColor(color(t.edge))?)?;
+            stroke.SetStrokeThickness(1.0)?;
+            edge.Shapes()?.Append(&stroke)?;
+            panel.Children()?.InsertAtTop(&edge)?;
+        }
 
         clipped.SetClip(
             &scene
@@ -2244,7 +2273,8 @@ impl ControlScene {
                 self.reveal.SetCornerRadius(seed.2)?;
             }
             self.growing = true;
-            let time = 0.34 * ts;
+            // Quick on the way in, gentle on the way out, as the dock moves.
+            let time = 0.24 * ts;
             tween_scalar(&self.c, &o, "Opacity", 1.0, 0.09 * ts, 0.0)?;
             tween_vec2(&self.c, &g, "Offset", v2(0.0, 0.0), time)?;
             tween_vec2(&self.c, &g, "Size", self.full, time)?;
@@ -2282,8 +2312,9 @@ impl ControlScene {
                 &o,
                 "Offset",
                 v3(x, 0.0),
-                0.34 * time_scale,
-                (0.25, 1.12, 0.35, 1.0),
+                0.26 * time_scale,
+                // No overshoot: nothing on the dock bounces.
+                (0.2, 0.9, 0.3, 1.0),
             )
         } else {
             o.StopAnimation(&crate::anim::h("Offset"))?;

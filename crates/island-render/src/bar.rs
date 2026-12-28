@@ -55,7 +55,7 @@ type Plate = (
 /// Cross-fade of the status icons when one changes, seconds.
 /// The highlight under a bar item glides to the next item in this time:
 /// the same as the highlight inside the drop-downs.
-const PLATE_GLIDE: f32 = 0.16;
+const PLATE_GLIDE: f32 = 0.12;
 const STATUS_FADE: f32 = 0.18;
 
 /// A status icon at the right of the bar.
@@ -148,10 +148,12 @@ impl BarScene {
         root.SetScale(uniform_scale(scale))?;
 
         let background = c.CreateSpriteVisual()?;
-        background.SetBrush(&c.CreateColorBrushWithColor(color(t.surface))?)?;
+        crate::glass::dress(&c, &background)?;
         root.Children()?.InsertAtTop(&background)?;
         let hairline = c.CreateSpriteVisual()?;
-        hairline.SetBrush(&c.CreateColorBrushWithColor(color(t.edge.with_alpha(0.7)))?)?;
+        // Glass has no outline (as on the dock); the solid bar keeps its line.
+        let line = if crate::glass::enabled() { 0.0 } else { 0.7 };
+        hairline.SetBrush(&c.CreateColorBrushWithColor(color(t.edge.with_alpha(line)))?)?;
         root.Children()?.InsertAtTop(&hairline)?;
 
         let mut layers = Layers::new(gfx, &c, scale);

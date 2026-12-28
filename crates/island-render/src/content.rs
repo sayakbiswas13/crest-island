@@ -112,6 +112,8 @@ pub enum NetworkList {
 pub struct DeviceRow {
     pub name: String,
     pub connected: bool,
+    /// An audio device: it gets a Connect / Disconnect button.
+    pub audio: bool,
 }
 
 /// The Sound page beyond the output volume.

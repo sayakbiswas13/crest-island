@@ -36,6 +36,9 @@ impl Composition {
     /// Show `root` in `hwnd`. The returned target must be kept alive for as
     /// long as the window shows the tree.
     pub fn attach(&self, hwnd: HWND, root: &Visual) -> Result<DesktopWindowTarget> {
+        if crate::glass::enabled() {
+            crate::glass::window(hwnd);
+        }
         let interop: ICompositorDesktopInterop = self.compositor.cast()?;
         // SAFETY: hwnd is a live window owned by this thread.
         let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };

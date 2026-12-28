@@ -9,6 +9,7 @@
 //! - [`motion`]: the spring-driven measurements every scene binds to.
 //! - [`surface`]: drawn layers, content groups, the liquid outline.
 //! - [`theme`]: colours and type.
+//! - [`glass`]: the blurred, veiled surface of the bar and its drop-downs.
 //! - [`content`]: the plain data the scenes display.
 //! - [`bar`], [`panel`], [`control`]: the top bar strip, the media panel and
 //!   the control center, built from the pieces above.
@@ -19,6 +20,7 @@ pub mod content;
 pub mod control;
 pub mod effects;
 pub mod gfx;
+pub mod glass;
 pub mod host;
 mod icons;
 pub mod motion;

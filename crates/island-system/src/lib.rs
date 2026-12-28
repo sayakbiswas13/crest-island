@@ -12,6 +12,7 @@
 mod apps;
 mod audio;
 mod brightness;
+mod btaudio;
 mod devices;
 mod media;
 mod mic;
@@ -28,7 +29,7 @@ use std::sync::Arc;
 
 pub use apps::BackgroundApp;
 pub use audio::VolumeState;
-pub use devices::Device;
+pub use devices::{probe_audio, Device};
 pub use media::{MediaAction, MediaState};
 pub use mixer::{sound_switch_check, AppVolume, Mixer, SoundDevice};
 pub use notifications::{official_change_event, Icon, Notice, Notices};
@@ -66,6 +67,8 @@ pub enum Event {
     WifiFailed(&'static str),
     /// Paired Bluetooth devices, connected ones first.
     Devices(Vec<Device>),
+    /// A device could not be asked to connect or disconnect.
+    DeviceFailed(&'static str),
     /// The default microphone: `Some(muted)`, `None` without one.
     Mic(Option<bool>),
     /// Default devices, microphone level and per-app volumes, after
@@ -114,6 +117,8 @@ pub struct System {
     mixer: Sender<mixer::Cmd>,
     apps: Sender<apps::Cmd>,
     quick: Sender<quick::Cmd>,
+    /// For commands that run on a thread of their own.
+    out: Out,
 }
 
 impl System {
@@ -135,9 +140,21 @@ impl System {
             quick: quick::start(out.clone()),
             power: {
                 devices::start(out.clone());
-                power::start(out)
+                power::start(out.clone())
             },
+            out,
         }
+    }
+
+    /// Ask a paired Bluetooth audio device to connect or disconnect. The
+    /// list of devices says what became of it.
+    pub fn switch_device(&self, device: &Device, connect: bool) {
+        devices::switch(
+            self.out.clone(),
+            device.container.clone(),
+            device.name.clone(),
+            connect,
+        );
     }
 
     /// The next queued event, if any. Never blocks.

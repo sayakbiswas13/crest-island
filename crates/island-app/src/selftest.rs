@@ -229,7 +229,9 @@ struct Rig {
 
 impl Rig {
     fn start(extra: &[&str]) -> Result<Self, String> {
-        let mut args = vec!["--test-instance"];
+        // Solid: the tests read the bar's pixels, which glass would tint
+        // with whatever is behind it.
+        let mut args = vec!["--test-instance", "--solid"];
         args.extend_from_slice(extra);
         // Another bar (the installed one) may already hold the top strip:
         // this one docks at the top of what is left.
@@ -578,6 +580,12 @@ fn motion(out: &Path) -> Result<String, String> {
         // A. One uninterrupted spring: the chip appears (idle -> compact).
         rig.goto(Mode::Idle);
         sleep(Duration::from_millis((900.0 * ts) as u64));
+        // `CREST_REST_FIRST=1`: wait until the bar has handed its idle
+        // memory back (10 s after its last motion), so that the motion
+        // measured next is the first one after a rest.
+        if !slow && std::env::var_os("CREST_REST_FIRST").is_some() {
+            sleep(Duration::from_secs(12));
+        }
         let mut mirror = MorphMirror::at_rest(target_for(Mode::Idle));
         mirror.retarget(target_for(Mode::Compact), &tuning, 0.0);
         let predict = |t: f64| span_for(mirror.shape(t.max(0.0)).aw);
@@ -1001,7 +1009,7 @@ fn launch() -> Result<String, String> {
     let (mut times, mut window_times, mut strip_times) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..7 {
         let t0 = Instant::now();
-        let mut app = spawn(&["--test-instance", "--inert", "--base", "compact"])?;
+        let mut app = spawn(&["--test-instance", "--solid", "--inert", "--base", "compact"])?;
         let pid = app.id();
         let mut window_at = None;
         let mut strip_at = None;

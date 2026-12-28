@@ -10,9 +10,9 @@ use crate::spring::{Spring, SpringParams};
 /// Live-tunable motion values. Defaults are the starting points to tune.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tuning {
-    /// Used when the shape grows: ~350 ms, slight overshoot.
+    /// Used when the shape grows: quick, no overshoot (the dock's way in).
     pub expand: SpringParams,
-    /// Used when the shape shrinks: ~280 ms, no overshoot.
+    /// Used when the shape shrinks: gentler, no overshoot (the dock's way out).
     pub collapse: SpringParams,
     /// Content starts this long after the shape, seconds.
     pub content_delay: f32,
@@ -30,8 +30,8 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            expand: SpringParams::new(0.75, 0.36),
-            collapse: SpringParams::new(1.0, 0.27),
+            expand: SpringParams::new(1.0, 0.26),
+            collapse: SpringParams::new(1.0, 0.32),
             content_delay: 0.05,
             content_in: 0.18,
             content_out: 0.09,

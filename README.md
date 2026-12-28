@@ -74,7 +74,8 @@ deleted afterwards.
 - **Status icons**, each opening its own drop-down:
   - **Background apps**: programs that have a tray icon, with Open, Quit,
     End task and Show in folder (right click a row, or its "more" button).
-  - **Bluetooth**: paired devices (read only).
+  - **Bluetooth**: paired devices; connect or disconnect headphones, earbuds
+    and speakers with one click.
   - **Wi-Fi**: networks in range; join one that has a saved profile; disconnect.
   - **Sound**: output and microphone level, mute, a volume per app, and
     switching the default output or microphone.
@@ -182,8 +183,9 @@ use. A few things do not, and may stop working after a Windows update:
 - The background apps menu offers Crest Island's own actions. It cannot show a
   program's own tray menu: Windows has no API for reading other programs' tray
   icons.
-- Bluetooth devices cannot be connected or disconnected from the list (no
-  documented API).
+- Only Bluetooth audio devices (headphones, earbuds, speakers) can be
+  connected or disconnected from the list; phones, watches, mice and keyboards
+  are listed only.
 - No Dark Mode, Focus or sharing tiles (no documented API).
 - A Wi-Fi network that needs a password opens Windows' own network list.
 - Not built yet: settings, tray icon for the bar itself, album art, timers,

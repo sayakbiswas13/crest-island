@@ -32,11 +32,15 @@ pub fn run(args: &[String]) -> Result<i32, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut history = Vec::new();
     loop {
-        let status = Command::new(&exe)
+        let mut child = Command::new(&exe)
             .arg(CHILD_FLAG)
             .args(args)
-            .status()
+            .spawn()
             .map_err(|e| e.to_string())?;
+        // From here the supervisor only waits: what it used to start the
+        // bar goes back to Windows.
+        crate::bar::give_back_idle_memory();
+        let status = child.wait().map_err(|e| e.to_string())?;
         // A clean quit (the quit command, or the session ending) ends both.
         if status.success() {
             return Ok(0);

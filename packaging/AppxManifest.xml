@@ -10,7 +10,7 @@
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities">
-  <Identity Name="CrestIsland" Publisher="CN=CrestIsland" Version="0.2.1.0" ProcessorArchitecture="neutral" />
+  <Identity Name="CrestIsland" Publisher="CN=CrestIsland" Version="0.3.0.0" ProcessorArchitecture="neutral" />
   <Properties>
     <DisplayName>Crest Island</DisplayName>
     <PublisherDisplayName>Crest Island</PublisherDisplayName>

@@ -223,3 +223,27 @@ impl Rng {
         lo + self.next() % (hi - lo).max(1)
     }
 }
+
+/// Whether Windows' "Transparency effects" setting is on (on when unreadable).
+/// One registry read, made once at start before any window exists.
+/// https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-reggetvaluew
+pub fn transparency_on() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("EnableTransparency");
+    let (mut value, mut size) = (1u32, 4u32);
+    // SAFETY: both strings are NUL-terminated and outlive the call; the
+    // buffer is four bytes, as `size` says.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            pcwstr(&key),
+            pcwstr(&name),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    read.is_err() || value != 0
+}

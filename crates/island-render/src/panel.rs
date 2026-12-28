@@ -132,52 +132,59 @@ impl PanelScene {
             info_layer: 0,
         };
 
-        // Body, with the shadow taken from its outline.
-        let body = scene.c.CreateShapeVisual()?;
-        body.SetSize(size)?;
-        let shape = scene
-            .c
-            .CreateSpriteShapeWithGeometry(&scene.geometry(0.0)?)?;
-        shape.SetFillBrush(&scene.c.CreateColorBrushWithColor(color(t.surface))?)?;
-        body.Shapes()?.Append(&shape)?;
-        // Soft shadow: stacked, slightly larger outlines, each very faint.
-        // Plain shapes only. A LayerVisual with a DropShadow misdrew over
-        // another composition-hosted window whenever something inside the
-        // drop-down animated (see-through body, then black patches; seen on
-        // screen).
-        let shade = scene.c.CreateShapeVisual()?;
-        shade.SetSize(size)?;
-        shade.SetOffset(Vector3 {
-            x: 0.0,
-            y: 5.0,
-            z: 0.0,
-        })?;
-        const RINGS: u8 = 8;
-        for ring in (1..=RINGS).rev() {
-            let outline = scene
+        // Glass: the blur and the veil, cut to the outline, with no shadow
+        // and no edge line (the look of the dock). Solid otherwise.
+        if crate::glass::enabled() {
+            let glass = crate::glass::body(&scene.c, size, &scene.geometry(0.0)?)?;
+            panel.Children()?.InsertAtTop(&glass)?;
+        } else {
+            // Body, with the shadow taken from its outline.
+            let body = scene.c.CreateShapeVisual()?;
+            body.SetSize(size)?;
+            let shape = scene
                 .c
-                .CreateSpriteShapeWithGeometry(&scene.geometry(-2.0 * f32::from(ring))?)?;
-            outline.SetFillBrush(&scene.c.CreateColorBrushWithColor(Color {
-                A: (255.0 * t.shadow_opacity / f32::from(RINGS) * 0.9) as u8,
-                R: 0,
-                G: 0,
-                B: 0,
-            })?)?;
-            shade.Shapes()?.Append(&outline)?;
-        }
-        panel.Children()?.InsertAtTop(&shade)?;
-        panel.Children()?.InsertAtTop(&body)?;
+                .CreateSpriteShapeWithGeometry(&scene.geometry(0.0)?)?;
+            shape.SetFillBrush(&scene.c.CreateColorBrushWithColor(color(t.surface))?)?;
+            body.Shapes()?.Append(&shape)?;
+            // Soft shadow: stacked, slightly larger outlines, each very faint.
+            // Plain shapes only. A LayerVisual with a DropShadow misdrew over
+            // another composition-hosted window whenever something inside the
+            // drop-down animated (see-through body, then black patches; seen on
+            // screen).
+            let shade = scene.c.CreateShapeVisual()?;
+            shade.SetSize(size)?;
+            shade.SetOffset(Vector3 {
+                x: 0.0,
+                y: 5.0,
+                z: 0.0,
+            })?;
+            const RINGS: u8 = 8;
+            for ring in (1..=RINGS).rev() {
+                let outline = scene
+                    .c
+                    .CreateSpriteShapeWithGeometry(&scene.geometry(-2.0 * f32::from(ring))?)?;
+                outline.SetFillBrush(&scene.c.CreateColorBrushWithColor(Color {
+                    A: (255.0 * t.shadow_opacity / f32::from(RINGS) * 0.9) as u8,
+                    R: 0,
+                    G: 0,
+                    B: 0,
+                })?)?;
+                shade.Shapes()?.Append(&outline)?;
+            }
+            panel.Children()?.InsertAtTop(&shade)?;
+            panel.Children()?.InsertAtTop(&body)?;
 
-        // Faint inner edge highlight, half a DIP inside the outline.
-        let edge = scene.c.CreateShapeVisual()?;
-        edge.SetSize(size)?;
-        let stroke = scene
-            .c
-            .CreateSpriteShapeWithGeometry(&scene.geometry(0.5)?)?;
-        stroke.SetStrokeBrush(&scene.c.CreateColorBrushWithColor(color(t.edge))?)?;
-        stroke.SetStrokeThickness(1.0)?;
-        edge.Shapes()?.Append(&stroke)?;
-        panel.Children()?.InsertAtTop(&edge)?;
+            // Faint inner edge highlight, half a DIP inside the outline.
+            let edge = scene.c.CreateShapeVisual()?;
+            edge.SetSize(size)?;
+            let stroke = scene
+                .c
+                .CreateSpriteShapeWithGeometry(&scene.geometry(0.5)?)?;
+            stroke.SetStrokeBrush(&scene.c.CreateColorBrushWithColor(color(t.edge))?)?;
+            stroke.SetStrokeThickness(1.0)?;
+            edge.Shapes()?.Append(&stroke)?;
+            panel.Children()?.InsertAtTop(&edge)?;
+        }
 
         clipped.SetClip(
             &scene
@@ -384,7 +391,8 @@ impl PanelScene {
                 self.reveal.SetCornerRadius(seed.2)?;
             }
             self.growing = true;
-            let time = 0.34 * ts;
+            // Quick on the way in, gentle on the way out, as the dock moves.
+            let time = 0.24 * ts;
             tween_scalar(&self.c, &o, "Opacity", 1.0, 0.09 * ts, 0.0)?;
             tween_vec2(&self.c, &g, "Offset", v2(0.0, 0.0), time)?;
             tween_vec2(&self.c, &g, "Size", self.full, time)?;

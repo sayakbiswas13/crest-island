@@ -38,6 +38,8 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Glass unless Windows' transparency effects are off, or `--solid`.
+    island_render::glass::set_enabled(!flag(&args, "--solid") && util::transparency_on());
     let code = match run(&args) {
         Ok(code) => code,
         Err(e) => {
@@ -90,6 +92,31 @@ fn run(args: &[String]) -> Result<i32, String> {
         match island_system::power_mode_check() {
             Ok(mode) => println!("power mode {mode}: set call accepted"),
             Err(why) => println!("power mode: {why}"),
+        }
+        return Ok(0);
+    }
+    // Read-only: the Bluetooth audio drivers found, and the paired devices
+    // with whether each is seen as an audio device. Asks nothing of them.
+    if flag(args, "--bt-probe") {
+        for line in island_system::probe_audio() {
+            println!("driver  {line}");
+        }
+        let system = island_system::System::start(std::sync::Arc::new(|| {}));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut last = Vec::new();
+        while std::time::Instant::now() < until {
+            while let Some(event) = system.poll() {
+                if let island_system::Event::Devices(list) = event {
+                    last = list;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for d in last {
+            println!(
+                "paired  {} connected={} audio={} [{}]",
+                d.name, d.connected, d.audio, d.container
+            );
         }
         return Ok(0);
     }

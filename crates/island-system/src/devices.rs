@@ -3,8 +3,8 @@
 //! <https://learn.microsoft.com/uwp/api/windows.devices.enumeration.devicewatcher>
 //! <https://learn.microsoft.com/windows/apps/develop/devices-sensors/device-information-properties>
 //!
-//! Windows documents no way for an app to connect or disconnect a paired
-//! audio device on demand, so this is read-only.
+//! Audio devices can be asked to connect or disconnect (`btaudio.rs`); for
+//! anything else Windows documents no way, so those rows are read-only.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,12 +21,36 @@ use crate::wait::init_com;
 use crate::{Event, Out};
 
 const CONNECTED: &str = "System.Devices.Aep.IsConnected";
+/// The device container, which a sound endpoint of the same device shares.
+const CONTAINER: &str = "System.Devices.Aep.ContainerId";
 
 /// A paired Bluetooth device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub name: String,
     pub connected: bool,
+    /// Its device container as plain text; empty if Windows gave none.
+    pub container: String,
+    /// It has a Bluetooth audio driver, so it can be asked to connect or
+    /// disconnect.
+    pub audio: bool,
+}
+
+fn container(props: &windows::core::Result<IMapView<HSTRING, IInspectable>>) -> String {
+    let read = || {
+        let value = props
+            .as_ref()
+            .ok()?
+            .Lookup(&HSTRING::from(CONTAINER))
+            .ok()?;
+        let id = value
+            .cast::<IReference<windows::core::GUID>>()
+            .ok()?
+            .Value()
+            .ok()?;
+        Some(crate::btaudio::plain(&format!("{id:?}")))
+    };
+    read().unwrap_or_default()
 }
 
 type Known = Arc<Mutex<BTreeMap<String, Device>>>;
@@ -42,7 +66,13 @@ pub(crate) fn rows(known: &BTreeMap<String, Device>) -> Vec<Device> {
     let mut out: Vec<Device> = Vec::new();
     for d in known.values() {
         match out.iter_mut().find(|o| o.name == d.name) {
-            Some(same) => same.connected |= d.connected,
+            Some(same) => {
+                same.connected |= d.connected;
+                same.audio |= d.audio;
+                if same.container.is_empty() {
+                    same.container = d.container.clone();
+                }
+            }
             None => out.push(d.clone()),
         }
     }
@@ -51,7 +81,17 @@ pub(crate) fn rows(known: &BTreeMap<String, Device>) -> Vec<Device> {
 }
 
 fn report(known: &Known, out: &Out) {
-    if let Ok(known) = known.lock() {
+    // Which of them have a Bluetooth audio driver: read from the sound
+    // devices each time the list changes (this runs on Windows' own
+    // threads, never the UI's).
+    init_com();
+    let filters = crate::btaudio::filters();
+    if let Ok(mut known) = known.lock() {
+        for d in known.values_mut() {
+            d.audio = filters
+                .iter()
+                .any(|f| crate::btaudio::belongs(f, &d.container, &d.name));
+        }
         out.send(Event::Devices(rows(&known)));
     }
 }
@@ -61,7 +101,8 @@ fn watch(
     known: &Known,
     out: &Out,
 ) -> Option<DeviceWatcher> {
-    let wanted: IIterable<HSTRING> = vec![HSTRING::from(CONNECTED)].into();
+    let wanted: IIterable<HSTRING> =
+        vec![HSTRING::from(CONNECTED), HSTRING::from(CONTAINER)].into();
     let watcher = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
         &selector.ok()?,
         &wanted,
@@ -75,9 +116,12 @@ fn watch(
                 if let Some(info) = info.as_ref() {
                     let name = info.Name()?.to_string_lossy();
                     if !name.is_empty() {
+                        let props = info.Properties();
                         let device = Device {
                             name,
-                            connected: connected(info.Properties()).unwrap_or(false),
+                            container: container(&props),
+                            connected: connected(props).unwrap_or(false),
+                            audio: false,
                         };
                         if let Ok(mut known) = k.lock() {
                             known.insert(info.Id()?.to_string_lossy(), device);
@@ -132,6 +176,31 @@ fn watch(
     Some(watcher)
 }
 
+/// Ask a paired audio device to connect or disconnect, on a thread of its
+/// own: the driver may take seconds to answer. What became of it arrives
+/// through the watchers; a refusal as [`Event::DeviceFailed`].
+pub(crate) fn switch(out: Out, container: String, name: String, connect: bool) {
+    std::thread::spawn(move || {
+        init_com();
+        if let Err(why) = crate::btaudio::ask(&container, &name, connect) {
+            out.send(Event::DeviceFailed(why));
+        }
+    });
+}
+
+/// Read-only, for `--system-probe`: each Bluetooth audio driver found
+/// (the device's name and container, and how its id begins).
+pub fn probe_audio() -> Vec<String> {
+    init_com();
+    crate::btaudio::filters()
+        .into_iter()
+        .map(|f| {
+            let id: String = f.id.chars().take(48).collect();
+            format!("{} [{}] {}", f.name, f.container, id)
+        })
+        .collect()
+}
+
 pub(crate) fn start(out: Out) {
     std::thread::spawn(move || {
         init_com();
@@ -177,6 +246,8 @@ mod tests {
                 Device {
                     name: name.into(),
                     connected,
+                    container: String::new(),
+                    audio: false,
                 },
             );
         }
