@@ -38,12 +38,15 @@ use island_system::{
     Notices, QuickState, RadioKind, RadioState, System, VolumeState,
 };
 use windows::core::{Error, Result};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Power::{
-    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    RegisterPowerSettingNotification, SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
+    ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -105,6 +108,9 @@ const TIMER_ANIM: usize = 2;
 const TIMER_STRESS: usize = 3;
 const TIMER_REPLAY: usize = 4;
 const TIMER_CLOCK: usize = 5;
+/// `GUID_BATTERY_PERCENTAGE_REMAINING` ("Power Setting GUIDs" on Microsoft Learn).
+const BATTERY_PERCENTAGE_REMAINING: windows::core::GUID =
+    windows::core::GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1);
 /// Re-reads the pointer shortly after the last raw movement. Measured on
 /// build 26300: WM_INPUT can arrive before GetCursorPos reflects the move, so
 /// the final event of a fast flick would otherwise be judged at the old
@@ -3079,6 +3085,11 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 }
                 TIMER_CLOCK => {
                     app.update_clock();
+                    // Should a charge notice ever be missed, the figure is
+                    // at most a minute old: the bar is awake here anyway.
+                    if let Some(system) = &app.system {
+                        system.reread_battery();
+                    }
                     // The minute's tick is the one moment a resting bar is
                     // awake anyway. Whatever came back into use since the
                     // last rest without any motion (a display plugged in, a
@@ -3509,6 +3520,23 @@ pub fn run(opts: Options) -> Result<i32> {
             );
         }
     })));
+    // Ask to be told when the battery's charge changes. Without this the
+    // window only hears of a change of power source, and the figure stood
+    // still between two of those (it read 93 % at 50 %).
+    // <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerpowersettingnotification>
+    // <https://learn.microsoft.com/windows/win32/power/power-setting-guids>
+    // The registration lasts as long as the window, so the handle is not kept.
+    // SAFETY: a live window handle and a GUID that outlives the call.
+    let asked = unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(raw_hwnd as *mut _),
+            &BATTERY_PERCENTAGE_REMAINING,
+            windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    };
+    if let Err(e) = asked {
+        eprintln!("crest-island: battery notifications: {e}");
+    }
     mark("integrations started");
     if opts.lab {
         app.lab = Some(Lab::create(&app)?);

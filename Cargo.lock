@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "island-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "island-core",
  "island-render",
@@ -187,14 +187,14 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "island-render"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "island-core",
  "windows",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "island-system"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "windows",
  "windows-collections",

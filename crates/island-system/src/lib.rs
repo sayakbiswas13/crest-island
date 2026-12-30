@@ -294,6 +294,11 @@ impl System {
         let _ = self.quick.send(quick::Cmd::Hotspot(on));
     }
 
+    /// Re-read the battery alone; reported only if it changed.
+    pub fn reread_battery(&self) {
+        let _ = self.power.send(());
+    }
+
     /// Re-read the battery and energy saver (call on `WM_POWERBROADCAST`).
     pub fn refresh_battery(&self) {
         let _ = self.quick.send(quick::Cmd::Refresh);
