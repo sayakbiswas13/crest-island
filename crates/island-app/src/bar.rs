@@ -122,6 +122,14 @@ const TIMER_MEDIA: usize = 7;
 /// Fires once, a while after the last motion ended: the bar then hands its
 /// idle memory back to Windows (`give_back_idle_memory`).
 const TIMER_REST: usize = 8;
+/// Removes the plain start-up strips once the bar is on screen.
+const TIMER_SPLASH: usize = 9;
+/// How long the strips stay behind the bar after it is made. Read off the
+/// screen: with the solid bar the wallpaper never showed in between, and with
+/// glass the tone goes strip, a little lighter, then settles over about
+/// 150 ms. Keeping the strips in FRONT for this long was tried and removed:
+/// it delayed the finished bar by about 40 ms.
+const SPLASH_HOLD_MS: u32 = 60;
 const REST_AFTER_MS: u32 = 10_000;
 
 /// "TaskbarCreated": broadcast by Explorer when it (re)starts, at which point
@@ -211,6 +219,7 @@ impl Popup {
             right: x + w,
             bottom: y + h,
         };
+        let t = std::time::Instant::now();
         // SAFETY: our own window.
         unsafe {
             let _ = SetWindowPos(
@@ -223,6 +232,14 @@ impl Popup {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+        took(
+            if self.visible {
+                "window placed (already shown)"
+            } else {
+                "window shown"
+            },
+            t,
+        );
         self.visible = true;
     }
 
@@ -395,6 +412,9 @@ pub struct App {
     stress: Option<Stress>,
     pub trigger: ExpandTrigger,
     quitting: bool,
+    /// The plain strips shown before the bar could draw; removed shortly
+    /// after the bar is up.
+    splash: Option<crate::splash::Splash>,
 }
 
 struct Stress {
@@ -415,6 +435,34 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         Ok(mut slot) => slot.as_deref_mut().map(f),
         Err(_) => None,
     })
+}
+
+/// `CREST_TRACE=1`: how long a step of answering input took, on stderr.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CREST_TRACE").is_some())
+}
+
+/// Kept in memory and written out when the bar quits: writing each line as
+/// it happens cost about 5 ms after a pause and showed up as time taken by
+/// whatever step came next.
+static TOOK: std::sync::Mutex<Vec<(String, f64)>> = std::sync::Mutex::new(Vec::new());
+
+fn took(what: &str, since: std::time::Instant) {
+    if tracing() {
+        let ms = since.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut log) = TOOK.lock() {
+            log.push((what.to_string(), ms));
+        }
+    }
+}
+
+fn write_took() {
+    if let Ok(mut log) = TOOK.lock() {
+        for (what, ms) in log.drain(..) {
+            eprintln!("took {ms:6.2} ms  {what}");
+        }
+    }
 }
 
 fn diag(context: &str, r: Result<()>) {
@@ -677,7 +725,9 @@ impl MonitorBar {
                 // It grows out of the bar item above it.
                 self.control_scene.set_pop_origin(item - at);
                 self.control.shift = at - left;
+                let t = std::time::Instant::now();
                 diag("shift", self.control_scene.set_shift(at - left));
+                took("place: shift", t);
                 (
                     left,
                     CONTROL::WINDOW_WIDTH + (right - left),
@@ -1065,7 +1115,9 @@ impl App {
             self.prev_mode = self.shown_mode;
             self.shown_mode = mode;
         }
+        let t = std::time::Instant::now();
         self.open_popups(view.panel);
+        took("view: windows", t);
         // The page is left alone while the drop-down closes (changing it then
         // showed through the fade); it is chosen again before the next open.
         let tuning = self.tuning;
@@ -1080,8 +1132,10 @@ impl App {
             }
         } else {
             let cmds = self.mirror.retarget(goal, &tuning, now);
+            took("view: retargeted", t);
             diag("morph", self.motion.morph_to(&cmds));
         }
+        took("view: springs", t);
         for m in &mut self.monitors {
             diag("content", m.scene.show(view, &tuning));
             diag(
@@ -1093,11 +1147,13 @@ impl App {
                 m.control_scene.show(view.panel == Panel::Control, &tuning),
             );
         }
+        took("view: scenes shown", t);
         self.sync_control_button();
         if view.panel == Panel::Activity {
             self.push_media();
         }
         self.sync_media_timer();
+        took("view: button and media", t);
         let floor = now + 0.3 * f64::from(tuning.time_scale);
         self.anim_until = self.mirror.settle_time(0.25).max(floor);
         self.transitions += 1;
@@ -1117,12 +1173,15 @@ impl App {
             return;
         }
         let active = self.active.min(self.monitors.len().saturating_sub(1));
+        let t = std::time::Instant::now();
         if let Some(m) = self.monitors.get_mut(active) {
             if !m.fullscreen {
                 m.place(panel);
             }
         }
+        took("open: placed", t);
         self.set_raw_input(true);
+        took("open: raw input on", t);
     }
 
     /// Hide the windows of drop-downs that have finished closing.
@@ -1514,6 +1573,7 @@ impl App {
         if self.page == Page::WifiKey {
             self.end_key();
         }
+        let t_page = std::time::Instant::now();
         self.page = page;
         self.sys.note.clear();
         self.sys.bt_busy = None;
@@ -1548,13 +1608,17 @@ impl App {
                 system.refresh_notices();
             }
         }
+        took("page: refreshes asked", t_page);
+        let t = std::time::Instant::now();
         self.push_controls();
+        took("page: state pushed", t);
         self.sync_control_button();
         self.hot_control = None;
         self.each_control("page", |c, t| {
             c.hover(None, t)?;
             c.set_page(page, t)
         });
+        took("page: drawn and switched", t);
     }
 
     fn scan_wifi(&mut self) {
@@ -2836,6 +2900,18 @@ impl App {
     }
 
     fn on_cmd(&mut self, cmd: usize, value: isize) {
+        if cmd == CMD_QUIT {
+            write_took();
+        }
+        let t = std::time::Instant::now();
+        self.on_cmd_inner(cmd, value);
+        if tracing() {
+            took(&format!("command {cmd} {value}, all of it"), t);
+        }
+    }
+
+    fn on_cmd_inner(&mut self, cmd: usize, value: isize) {
+        let t0 = std::time::Instant::now();
         match cmd {
             CMD_GOTO => self.goto(mode_from_index(value)),
             CMD_SLOW => self.tuning.time_scale = if value != 0 { 10.0 } else { 1.0 },
@@ -2868,6 +2944,7 @@ impl App {
                         m.place(Panel::Control);
                     }
                 }
+                took("page command: placed", t0);
                 self.set_page(page);
             }
             // Test instances only, and only with CREST_WIFI_TEST set, because
@@ -3103,6 +3180,13 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     }
                 }
                 TIMER_MEDIA => app.push_media(),
+                TIMER_SPLASH => {
+                    // SAFETY: one-shot timer on our own window.
+                    unsafe {
+                        let _ = KillTimer(Some(app.hwnd), TIMER_SPLASH);
+                    }
+                    app.splash = None;
+                }
                 TIMER_REST => {
                     // SAFETY: one-shot timer on our own window.
                     unsafe {
@@ -3355,6 +3439,18 @@ pub fn run(opts: Options) -> Result<i32> {
 
     // SAFETY: plain query for this module's handle.
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+    // Something at the top of the screen at once; the bar proper needs the
+    // compositor first (see `splash.rs`). Glass cannot be matched by a plain
+    // colour, so there it is the veil's tone over a dark background.
+    let strip_colour = if island_render::glass::enabled() {
+        0x1F1F23
+    } else {
+        0x0B0B0D
+    };
+    let displays = monitors();
+    mark("displays listed");
+    let splash = crate::splash::show(hinstance, &displays, strip_colour, BAR::HEIGHT);
+    mark("plain strip shown");
     register_class(hinstance, CONTROL_CLASS, Some(control_proc))?;
     register_class(hinstance, BAR_CLASS, Some(bar_proc))?;
     register_class(hinstance, PANEL_CLASS, Some(panel_proc))?;
@@ -3490,6 +3586,7 @@ pub fn run(opts: Options) -> Result<i32> {
         stress: None,
         trigger: opts.trigger,
         quitting: false,
+        splash: Some(splash),
     });
     for info in monitors() {
         let bar = MonitorBar::create(&app.parts(), info, first_view)?;
@@ -3507,6 +3604,12 @@ pub fn run(opts: Options) -> Result<i32> {
     }
     app.update_clock();
     mark("clock drawn");
+    // The bar's first picture reaches the screen a few frames after this;
+    // the plain strips stay behind it until then, so the top is never bare.
+    // SAFETY: timer on our own window.
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_SPLASH, SPLASH_HOLD_MS, None);
+    }
     // Start the integrations last: their first reports arrive as messages.
     app.system = Some(System::start(std::sync::Arc::new(move || {
         // SAFETY: posting to a window handle is safe from any thread; if the

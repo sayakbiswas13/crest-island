@@ -18,6 +18,7 @@ mod frames;
 mod lab;
 mod probe;
 mod selftest;
+mod splash;
 mod supervisor;
 mod util;
 
