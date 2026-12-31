@@ -993,8 +993,12 @@ impl App {
         let over = match (hit, monitor, self.dragging) {
             (Hit::ControlPanel, Some(i), None) if !self.inert => {
                 let (x, y) = self.control_point(i);
-                self.hit_at(x, y)
-                    .filter(|h| !matches!(h, ControlHit::Track(..) | ControlHit::Level(..)))
+                self.hit_at(x, y).filter(|h| {
+                    !matches!(
+                        h,
+                        ControlHit::Track(..) | ControlHit::Level(..) | ControlHit::Seek(..)
+                    )
+                })
             }
             _ => None,
         };
@@ -1213,6 +1217,8 @@ impl App {
             can_toggle: m.can_toggle,
             can_next: m.can_next,
             can_previous: m.can_previous,
+            can_seek: m.can_seek,
+            art: m.art.as_ref().map(|a| (a.side, a.bgra.clone())),
         })
     }
 
@@ -1425,10 +1431,7 @@ impl App {
             volume: self.sys.volume.map(|v| (v.level, v.muted)),
             // Without the position, so the tile is only redrawn for a new
             // track or play state.
-            media: self.media_view().map(|m| MediaView {
-                timeline: None,
-                ..m
-            }),
+            media: self.media_view(),
             networks,
             wifi_searching: self.sys.wifi_scanning,
             wifi_limited: self.sys.wifi_limited,
@@ -1619,6 +1622,7 @@ impl App {
             c.set_page(page, t)
         });
         took("page: drawn and switched", t);
+        self.sync_media_timer();
     }
 
     fn scan_wifi(&mut self) {
@@ -1627,6 +1631,23 @@ impl App {
                 system.scan_wifi();
             }
         }
+    }
+
+    /// The progress line was pressed at `part` of its length: show the new
+    /// place at once and ask the app playing to go there. What it really did
+    /// comes back as a media event.
+    fn seek_to(&mut self, part: f32) {
+        let Some(m) = &mut self.sys.media else { return };
+        let (true, Some((_, length))) = (m.can_seek, m.timeline) else {
+            return;
+        };
+        let to = f64::from(part.clamp(0.0, 1.0)) * length;
+        m.timeline = Some((to, length));
+        m.at = std::time::Instant::now();
+        if let Some(system) = &self.system {
+            system.media(MediaAction::Seek(to));
+        }
+        self.push_controls();
     }
 
     /// Previous, play / pause or next (0, 1, 2) on the current session.
@@ -1640,6 +1661,7 @@ impl App {
             MediaAction::Previous => m.can_previous,
             MediaAction::TogglePlay => m.can_toggle,
             MediaAction::Next => m.can_next,
+            MediaAction::Seek(_) => m.can_seek,
         });
         if !allowed {
             return;
@@ -1777,7 +1799,7 @@ impl App {
                 }
             }
             // A level acts on the press, not the release.
-            ControlHit::Level(..) => {}
+            ControlHit::Level(..) | ControlHit::Seek(..) => {}
             ControlHit::Month(delta) => {
                 let (year, month) = self.cal_month;
                 self.cal_month = island_core::calendar::shift(year, month, delta);
@@ -2402,8 +2424,11 @@ impl App {
     /// The position in the open media panel advances once a second; nothing
     /// is drawn for it while the panel is closed.
     fn sync_media_timer(&mut self) {
-        let wanted = self.interaction.panel() == Panel::Activity
-            && self.sys.media.as_ref().is_some_and(|m| m.playing);
+        // The media tile's progress line moves while the control center's
+        // main page is open; nothing ticks when no page shows it.
+        let shown = self.interaction.panel() == Panel::Activity
+            || (self.page == Page::Main && self.monitors.iter().any(|m| m.control.visible));
+        let wanted = shown && self.sys.media.as_ref().is_some_and(|m| m.playing);
         if wanted == self.media_timer {
             return;
         }
@@ -2656,6 +2681,8 @@ impl App {
                     self.knob = Some((knob, i));
                     self.knob_to(knob, value);
                 }
+                // Like a level, the progress line acts on the press.
+                Some(ControlHit::Seek(part)) => self.seek_to(part),
                 other => self.pressed_control = other,
             }
             let tile = self.pressed_control.and_then(ControlHit::tile);
@@ -3022,6 +3049,7 @@ impl App {
                             system.refresh_mixer();
                         }
                     }
+                    Some(ControlHit::Seek(part)) => self.seek_to(part),
                     Some(hit) => self.control_clicked(hit),
                 }
             }
@@ -3179,7 +3207,14 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                         give_back_idle_memory();
                     }
                 }
-                TIMER_MEDIA => app.push_media(),
+                TIMER_MEDIA => {
+                    app.push_media();
+                    if app.monitors.iter().any(|m| m.control.visible) {
+                        app.push_controls();
+                    }
+                    // The page may have closed or changed since.
+                    app.sync_media_timer();
+                }
                 TIMER_SPLASH => {
                     // SAFETY: one-shot timer on our own window.
                     unsafe {

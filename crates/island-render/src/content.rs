@@ -49,9 +49,23 @@ pub struct MediaView {
     pub can_toggle: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    /// The app playing accepts a new position.
+    pub can_seek: bool,
+    /// The cover: side in pixels and its square of top-down BGRA pixels
+    /// with premultiplied alpha.
+    pub art: Option<(u32, std::sync::Arc<Vec<u8>>)>,
 }
 
 impl MediaView {
+    /// The same without the position, which moves by itself: what the
+    /// drawing of everything but the progress line depends on.
+    pub fn still(&self) -> Self {
+        Self {
+            timeline: None,
+            ..self.clone()
+        }
+    }
+
     /// One line for the grown chip: "Title — Artist".
     pub fn line(&self) -> String {
         match (self.title.is_empty(), self.artist.is_empty()) {

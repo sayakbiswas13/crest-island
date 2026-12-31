@@ -54,7 +54,17 @@ const GRID_H: f32 = ROUND * 2.0 + ROUND_GAP;
 /// Left part of a radio tile that switches it; the rest opens its list.
 const ICON_ZONE: f32 = 60.0;
 const MEDIA_H: f32 = TILE_H * 2.0 + GAP;
-const MEDIA_BUTTON_Y: f32 = 114.0;
+const MEDIA_BUTTON_Y: f32 = 116.0;
+/// The cover picture, at the tile's top left.
+const ART: f32 = 36.0;
+const ART_AT: (f32, f32) = (14.0, 12.0);
+/// The progress line of the media tile: left edge, centre line and width,
+/// inside the tile.
+const SEEK_X: f32 = 14.0;
+const SEEK_Y: f32 = 93.0;
+const SEEK_W: f32 = COL - 28.0;
+/// Height of the progress line's own layer (the line is in its middle).
+const SEEK_H: f32 = 12.0;
 const MEDIA_BUTTON_DX: f32 = 44.0;
 const MEDIA_BUTTON: f32 = 36.0;
 const CARD_W: f32 = K::OPEN_WIDTH - PAD * 2.0;
@@ -297,6 +307,9 @@ pub enum ControlHit {
     Pick(bool),
     /// Previous, play / pause, next.
     Media(usize),
+    /// The media tile's progress line, with the fraction (0..=1) at that
+    /// point.
+    Seek(f32),
     /// On a list page.
     Back,
     /// The on / off switch; on the notifications page, "Clear all".
@@ -356,6 +369,12 @@ pub fn knob_value(knob: Knob, x: f32) -> f32 {
         Knob::Mic => ((cx - TRACK_X) / TRACK_W).clamp(0.0, 1.0),
         Knob::App(_) => ((cx - APP_TRACK_X) / APP_TRACK_W).clamp(0.0, 1.0),
     }
+}
+
+/// How much of the media has played, 0..=1; `None` without a length.
+pub fn seek_part(timeline: Option<(f64, f64)>) -> Option<f32> {
+    let (at, length) = timeline?;
+    (length > 0.0).then(|| (at / length).clamp(0.0, 1.0) as f32)
 }
 
 /// Value of a slider for a pointer at window x (DIPs), clamped to 0..=1.
@@ -536,6 +555,15 @@ pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
                 _ => tile_hit(i),
             });
         }
+    }
+    if within(
+        RIGHT_X + SEEK_X - 4.0,
+        PAD + SEEK_Y - 6.0,
+        SEEK_W + 8.0,
+        11.0,
+    ) {
+        let at = (cx - RIGHT_X - SEEK_X) / SEEK_W;
+        return Some(ControlHit::Seek(at.clamp(0.0, 1.0)));
     }
     for i in 0..3 {
         let bx = RIGHT_X + COL * 0.5 + (i as f32 - 1.0) * MEDIA_BUTTON_DX;
@@ -1735,6 +1763,7 @@ pub struct ControlScene {
     sliders: Vec<SliderVisuals>,
     card_layers: [usize; 2],
     media_layer: usize,
+    seek_layer: usize,
     list_layer: usize,
     hover: windows::UI::Composition::ShapeVisual,
     hover_shape: windows::UI::Composition::CompositionRoundedRectangleGeometry,
@@ -1837,6 +1866,7 @@ impl ControlScene {
             sliders: Vec::new(),
             card_layers: [0, 0],
             media_layer: 0,
+            seek_layer: 0,
             list_layer: 0,
         };
 
@@ -1967,17 +1997,23 @@ impl ControlScene {
         self.media_layer = self.layers.add(&a, RIGHT_X, PAD, COL, MEDIA_H, move |p| {
             let s = state.borrow();
             plate(p, COL, MEDIA_H, 26.0, t);
-            p.fill_round_rect(14.0, 14.0, 40.0, 40.0, 10.0, t.accent.with_alpha(0.18));
-            p.icon(glyph::MUSIC, 34.0, 34.0, 18.0, t.accent)?;
+            let (ax, ay) = ART_AT;
+            let cover = s.media.as_ref().and_then(|m| m.art.as_ref());
+            let drawn = cover
+                .is_some_and(|(side, bgra)| p.pixels_round(*side, *side, bgra, ax, ay, ART, 9.0));
+            if !drawn {
+                p.fill_round_rect(ax, ay, ART, ART, 9.0, t.accent.with_alpha(0.18));
+                p.icon(glyph::MUSIC, ax + ART * 0.5, ay + ART * 0.5, 16.0, t.accent)?;
+            }
             let wide = COL - 28.0;
             let (playing, can) = match &s.media {
                 Some(m) => {
-                    p.text(m.short(), 14.0, 61.0, NAME, wide, t.text)?;
-                    p.text(&m.artist, 14.0, 79.0, SMALL, wide, t.text_dim)?;
+                    p.text(m.short(), 14.0, 53.0, NAME, wide, t.text)?;
+                    p.text(&m.artist, 14.0, 70.0, SMALL, wide, t.text_dim)?;
                     (m.playing, [m.can_previous, m.can_toggle, m.can_next])
                 }
                 None => {
-                    p.text("Not playing", 14.0, 61.0, NAME, wide, t.text_dim)?;
+                    p.text("Not playing", 14.0, 53.0, NAME, wide, t.text_dim)?;
                     (false, [false; 3])
                 }
             };
@@ -1994,6 +2030,34 @@ impl ControlScene {
             }
             Ok(())
         })?;
+
+        // --- how far along the media is: a layer of its own, so the second's
+        // tick redraws a thin strip and not the tile with its picture.
+        let state = self.state.clone();
+        self.seek_layer = self.layers.add(
+            &a,
+            RIGHT_X + SEEK_X,
+            PAD + SEEK_Y - SEEK_H * 0.5,
+            SEEK_W,
+            SEEK_H,
+            move |p| {
+                let s = state.borrow();
+                let Some(m) = &s.media else { return Ok(()) };
+                let Some(part) = seek_part(m.timeline) else {
+                    return Ok(());
+                };
+                let y = SEEK_H * 0.5 - 1.5;
+                p.fill_round_rect(0.0, y, SEEK_W, 3.0, 1.5, t.text.with_alpha(0.16));
+                let done = (SEEK_W * part).max(3.0);
+                p.fill_round_rect(0.0, y, done, 3.0, 1.5, t.text.with_alpha(0.9));
+                if m.can_seek {
+                    // A grip, only where the line can be pressed.
+                    let x = (SEEK_W * part).clamp(3.5, SEEK_W - 3.5);
+                    p.fill_round_rect(x - 3.5, SEEK_H * 0.5 - 3.5, 7.0, 7.0, 3.5, t.text);
+                }
+                Ok(())
+            },
+        )?;
 
         // --- Display and Sound cards
         for (i, y) in CARD_Y.into_iter().enumerate() {
@@ -2123,8 +2187,14 @@ impl ControlScene {
                 self.layers.redraw_fade(self.tiles[i].1, fade)?;
             }
         }
-        if before.media != view.media {
+        let still = |m: &Option<crate::MediaView>| m.as_ref().map(crate::MediaView::still);
+        if still(&before.media) != still(&view.media) {
             self.layers.redraw_fade(self.media_layer, fade)?;
+        }
+        let line = |m: &Option<crate::MediaView>| m.as_ref().map(|m| (m.timeline, m.can_seek));
+        if line(&before.media) != line(&view.media) {
+            // It moves every second: drawn at once, no cross-fade.
+            self.layers.redraw_one(self.seek_layer)?;
         }
         if before.brightness.is_some() != view.brightness.is_some() || before.note != view.note {
             self.layers.redraw_fade(self.card_layers[0], fade)?;
@@ -2600,6 +2670,38 @@ mod tests {
         for (i, y) in BATTERY_ROW_Y.into_iter().enumerate() {
             assert_eq!(at(Page::Battery, 100.0, y + 10.0), Some(ControlHit::Row(i)));
         }
+    }
+
+    #[test]
+    fn the_progress_line_gives_the_part_pressed() {
+        let at = |x: f32| {
+            hit(
+                Page::Main,
+                K::RIGHT - K::OPEN_WIDTH + x,
+                K::TOP + PAD + SEEK_Y,
+            )
+        };
+        let left = RIGHT_X + SEEK_X;
+        match at(left + SEEK_W * 0.25) {
+            Some(ControlHit::Seek(v)) => assert!((v - 0.25).abs() < 0.01),
+            other => panic!("expected the progress line, got {other:?}"),
+        }
+        assert_eq!(at(left - 2.0), Some(ControlHit::Seek(0.0)));
+        assert_eq!(at(left + SEEK_W + 2.0), Some(ControlHit::Seek(1.0)));
+        // It does not take the buttons' presses, nor they its.
+        let mid = K::RIGHT - K::OPEN_WIDTH + RIGHT_X + COL * 0.5;
+        assert_eq!(
+            hit(Page::Main, mid, K::TOP + PAD + MEDIA_BUTTON_Y),
+            Some(ControlHit::Media(1))
+        );
+        assert!(matches!(
+            hit(Page::Main, mid, K::TOP + PAD + SEEK_Y),
+            Some(ControlHit::Seek(_))
+        ));
+        assert_eq!(seek_part(Some((30.0, 120.0))), Some(0.25));
+        assert_eq!(seek_part(Some((500.0, 120.0))), Some(1.0));
+        assert_eq!(seek_part(Some((1.0, 0.0))), None);
+        assert_eq!(seek_part(None), None);
     }
 
     #[test]

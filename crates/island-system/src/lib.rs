@@ -30,7 +30,7 @@ use std::sync::Arc;
 pub use apps::BackgroundApp;
 pub use audio::VolumeState;
 pub use devices::{probe_audio, Device};
-pub use media::{MediaAction, MediaState};
+pub use media::{Art, MediaAction, MediaState};
 pub use mixer::{sound_switch_check, AppVolume, Mixer, SoundDevice};
 pub use notifications::{official_change_event, Icon, Notice, Notices};
 pub use power::Battery;

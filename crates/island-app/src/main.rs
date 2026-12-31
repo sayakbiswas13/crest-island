@@ -224,14 +224,16 @@ fn system_probe(seconds: f64, scan_wifi: bool) -> i32 {
             let at = start.elapsed().as_secs_f64() * 1000.0;
             match event {
                 Event::Media(Some(m)) => println!(
-                    "{at:7.0} ms  Media: title {} chars, artist {} chars, playing {}, timeline {:?}, toggle/next/prev {}/{}/{}",
+                    "{at:7.0} ms  Media: title {} chars, artist {} chars, playing {}, timeline {:?}, toggle/next/prev/seek {}/{}/{}/{}, cover {}",
                     m.title.chars().count(),
                     m.artist.chars().count(),
                     m.playing,
                     m.timeline.map(|(p, l)| (p.round(), l.round())),
                     m.can_toggle,
                     m.can_next,
-                    m.can_previous
+                    m.can_previous,
+                    m.can_seek,
+                    m.art.as_ref().map_or("none".to_string(), |a| format!("{0} x {0}", a.side))
                 ),
                 // Names stay out of the output; counts are enough to check.
                 Event::WifiName(n) => println!(

@@ -552,6 +552,73 @@ impl Painter<'_> {
         true
     }
 
+    /// Draw top-down BGRA pixels (premultiplied alpha) into a square with
+    /// rounded corners: the picture is the brush of a rounded rectangle.
+    /// <https://learn.microsoft.com/windows/win32/api/d2d1_1/nf-d2d1_1-id2d1devicecontext-createbitmapbrush(id2d1bitmap_constd2d1_bitmap_brush_properties1_constd2d1_brush_properties_id2d1bitmapbrush1)>
+    // A drawing primitive: the picture, its place, size and corner are all needed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pixels_round(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        x: f32,
+        y: f32,
+        side: f32,
+        radius: f32,
+    ) -> bool {
+        if width == 0 || height == 0 || bgra.len() != (width * height * 4) as usize {
+            return false;
+        }
+        let properties = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        // SAFETY: `bgra` holds exactly height rows of width * 4 bytes; the
+        // bitmap and brush are released at the end of this block.
+        unsafe {
+            let Ok(bitmap) = self.ctx.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr().cast()),
+                width * 4,
+                &properties,
+            ) else {
+                return false;
+            };
+            let Ok(brush) = self.ctx.CreateBitmapBrush(&bitmap, None, None) else {
+                return false;
+            };
+            // The brush lies in the drawing's own coordinates: scale the
+            // picture to the square and move it there.
+            brush.SetTransform(&Matrix3x2 {
+                m11: side / width as f32,
+                m12: 0.0,
+                m21: 0.0,
+                m22: side / height as f32,
+                m31: x,
+                m32: y,
+            });
+            brush.SetInterpolationMode1(D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + side,
+                    bottom: y + side,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.ctx.FillRoundedRectangle(&rr, &brush);
+        }
+        true
+    }
+
     /// Stroke a path with round caps and joins; with `fill`, fill it too.
     /// <https://learn.microsoft.com/windows/win32/direct2d/path-geometries-overview>
     pub fn path(&self, segs: &[Seg], fill: bool, width: f32, c: Rgba) -> Result<()> {
