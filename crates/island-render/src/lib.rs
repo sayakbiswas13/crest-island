@@ -32,9 +32,9 @@ pub use bar::{BarScene, StatusItem};
 pub use content::{AppRow, SoundView};
 pub use content::{
     CalendarView, ControlView, DeviceRow, IconImage, KeyView, MediaView, NetworkList, NetworkRow,
-    NoticeList, NoticeRow, Toggle,
+    NoticeList, NoticeRow, TimerView, Toggle,
 };
-pub use control::{app_menu_hit, APP_MENU, POWER_ACTIONS, POWER_MODES};
+pub use control::{app_menu_hit, APP_MENU, POWER_ACTIONS, POWER_MODES, TIMER_ADDS};
 pub use control::{ControlHit, ControlScene, Knob, Page, Quick, QuickView, Slider};
 pub use gfx::Gfx;
 pub use host::Composition;

@@ -31,7 +31,8 @@ use island_render::theme::Theme;
 use island_render::{
     AppRow, BarScene, CalendarView, Composition, ControlHit, ControlScene, ControlView, DeviceRow,
     Gfx, IconImage, KeyView, Knob, MediaView, Motion, NetworkList, NetworkRow, NoticeList,
-    NoticeRow, Page, PanelScene, Quick, QuickView, Slider, SoundView, StatusItem, Toggle,
+    NoticeRow, Page, PanelScene, Quick, QuickView, Slider, SoundView, StatusItem, TimerView,
+    Toggle, TIMER_ADDS,
 };
 use island_system::{
     BackgroundApp, Battery, Device, Event, Icon, MediaAction, MediaState, Mixer, Network, Networks,
@@ -124,6 +125,13 @@ const TIMER_MEDIA: usize = 7;
 const TIMER_REST: usize = 8;
 /// Removes the plain start-up strips once the bar is on screen.
 const TIMER_SPLASH: usize = 9;
+/// One shot at the moment the timer's or the stopwatch's shown second
+/// changes, or the timer runs out.
+const TIMER_WORK: usize = 10;
+/// A finished timer sounds again until it is put away.
+const TIMER_RING: usize = 11;
+const RING_EVERY_MS: u32 = 2500;
+const RINGS: u8 = 4;
 /// How long the strips stay behind the bar after it is made. Read off the
 /// screen: with the solid bar the wallpaper never showed in between, and with
 /// glass the tone goes strip, a little lighter, then settles over about
@@ -400,6 +408,14 @@ pub struct App {
     /// Which page of the control center is showing.
     page: Page,
     media_timer: bool,
+    /// The countdown and the stopwatch of the timer page; while either runs
+    /// chip A shows it.
+    timer: island_core::Timer,
+    watch: island_core::Stopwatch,
+    /// What chip A last showed (text, grown line).
+    chip_text: (String, String),
+    /// How many more times a finished timer still sounds.
+    rings_left: u8,
     click_log: Option<File>,
     anim_until: f64,
     anim_timer: bool,
@@ -438,6 +454,46 @@ pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 /// `CREST_TRACE=1`: how long a step of answering input took, on stderr.
+/// Windows' own alarm sound, once, without waiting for it; the plain
+/// attention sound if this PC has no alarm sound set.
+/// "The sound is played asynchronously and PlaySound returns immediately
+/// after beginning the sound." `SND_NODEFAULT`: "If the sound cannot be
+/// found, PlaySound returns silently without playing the default sound."
+/// <https://learn.microsoft.com/previous-versions/dd743680(v=vs.85)>
+/// The alarm's name is the sound event Windows lists under Sounds
+/// ("Notification.Looping.Alarm", in the registry's AppEvents); the page
+/// names only the older events, so the documented "SystemExclamation" is
+/// used when that event has no sound. Seen here: an asynchronous call
+/// answers TRUE for a name that does not exist too, so which to play is
+/// decided by looking, not by the answer. `CREST_NO_SOUND=1` keeps it
+/// silent (tests).
+fn play_alarm() {
+    use windows::core::w;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    if std::env::var_os("CREST_NO_SOUND").is_some() {
+        return;
+    }
+    let name = if crate::util::alarm_sound_set() {
+        w!("Notification.Looping.Alarm")
+    } else {
+        w!("SystemExclamation")
+    };
+    // SAFETY: constant, terminated strings; the call does not keep them.
+    unsafe {
+        let _ = PlaySoundW(name, None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// "If this parameter is NULL, any currently playing waveform sound is
+/// stopped." (same page)
+fn stop_alarm() {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_FLAGS};
+    // SAFETY: a null name is the documented way to stop.
+    unsafe {
+        let _ = PlaySoundW(windows::core::PCWSTR::null(), None, SND_FLAGS(0));
+    }
+}
+
 fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CREST_TRACE").is_some())
@@ -686,7 +742,7 @@ impl MonitorBar {
                 let left = island_core::bell_left(w);
                 return Some((left - 1.0, left + BAR::BELL_WIDTH - 4.0));
             }
-            Page::Calendar => {
+            Page::Calendar | Page::Timer => {
                 let right = w - BAR::EDGE_PAD;
                 return Some((right - BAR::CLOCK_WIDTH - 6.0, right + 6.0));
             }
@@ -1222,13 +1278,133 @@ impl App {
         })
     }
 
+    fn timer_view(&self) -> TimerView {
+        let now = self.now();
+        TimerView {
+            time: island_core::clock_text(self.timer.left(now), true),
+            phase: self.timer.phase(),
+            can_start: self.timer.can_start(),
+            watch: island_core::clock_text(self.watch.elapsed(now), false),
+            watch_running: self.watch.running(),
+            watch_zero: self.watch.is_zero(),
+        }
+    }
+
+    /// Bring everything that shows the timer or the stopwatch up to date:
+    /// chip A on the bar (there while a timer is set going or the stopwatch
+    /// runs), the open page, the sound when a timer runs out, and the one
+    /// wake-up for the next change. Nothing ticks while nothing counts.
+    fn sync_clockwork(&mut self) {
+        use island_core::TimerPhase;
+        let now = self.now();
+        let finished = self.timer.tick(now);
+        let phase = self.timer.phase();
+        let shown = phase != TimerPhase::Idle || self.watch.running();
+        let text = match phase {
+            TimerPhase::Done => "Done".to_owned(),
+            TimerPhase::Idle => island_core::clock_text(self.watch.elapsed(now), false),
+            _ => island_core::clock_text(self.timer.left(now), true),
+        };
+        let line = if phase == TimerPhase::Done {
+            "Timer finished"
+        } else {
+            ""
+        };
+        if !self.fixed {
+            if shown && (self.chip_text.0 != text || self.chip_text.1 != line) {
+                for m in &self.monitors {
+                    diag("timer chip", m.scene.set_chip(&text, line));
+                }
+                self.chip_text = (text, line.to_owned());
+            }
+            let base = if shown { Mode::Compact } else { Mode::Idle };
+            if self.interaction.base() != base {
+                self.signal(InteractionEvent::SetBase(base), now);
+            }
+            if finished {
+                // The chip grows to say so, and the alarm sounds.
+                self.signal(InteractionEvent::Peek, now);
+                self.rings_left = RINGS;
+                self.ring();
+            }
+            self.reschedule(now);
+        }
+        if phase != TimerPhase::Done && self.rings_left > 0 {
+            self.rings_left = 0;
+            stop_alarm();
+            // SAFETY: timer on our own window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_RING);
+            }
+        }
+        if matches!(self.page, Page::Timer | Page::Calendar)
+            && self.monitors.iter().any(|m| m.control.visible)
+        {
+            self.push_controls();
+        }
+        // The next moment something shown changes: the second's turn of
+        // whichever counts, or the timer's own deadline.
+        let to_turn = |v: f64| v - v.floor();
+        let mut next: Option<f64> = None;
+        let mut sooner = |t: f64| next = Some(next.map_or(t, |n: f64| n.min(t)));
+        if phase == TimerPhase::Running {
+            let left = self.timer.left(now);
+            sooner(
+                if to_turn(left) > 0.0 {
+                    to_turn(left)
+                } else {
+                    1.0
+                }
+                .min(left),
+            );
+        }
+        if self.watch.running() {
+            sooner(1.0 - to_turn(self.watch.elapsed(now)));
+        }
+        if let (TimerPhase::Done, Some(t)) = (phase, self.timer.deadline()) {
+            sooner(t - now);
+        }
+        // SAFETY: timer on our own window.
+        unsafe {
+            match next {
+                Some(t) => {
+                    let ms = (t * 1000.0).ceil().max(1.0) as u32 + 3;
+                    SetTimer(Some(self.hwnd), TIMER_WORK, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_WORK);
+                }
+            }
+        }
+    }
+
+    /// Sound the alarm of a finished timer, and again after a pause until
+    /// it has sounded [`RINGS`] times or the timer is put away.
+    fn ring(&mut self) {
+        let done = self.timer.phase() == island_core::TimerPhase::Done;
+        // SAFETY: timers on our own window.
+        unsafe {
+            if done && self.rings_left > 0 {
+                self.rings_left -= 1;
+                play_alarm();
+                SetTimer(Some(self.hwnd), TIMER_RING, RING_EVERY_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_RING);
+            }
+        }
+    }
+
     fn push_media(&mut self) {
         let Some(view) = self.media_view() else {
             return;
         };
         let tuning = self.tuning;
         for m in &mut self.monitors {
-            diag("media", m.scene.set_media(Some(&view)));
+            // Chip A is the timer's; only the test modes that hold a chip
+            // in place still show the media title there.
+            if self.fixed {
+                diag("media", m.scene.set_media(Some(&view)));
+            }
             diag("media", m.panel_scene.set_media(&view, &tuning));
         }
     }
@@ -1356,6 +1532,7 @@ impl App {
         };
         ControlView {
             calendar,
+            timer: self.timer_view(),
             notice_scroll: self.notice_scroll,
             battery: self
                 .sys
@@ -1742,6 +1919,7 @@ impl App {
             ControlHit::Back => self.set_page(match self.page {
                 Page::WifiKey => Page::Wifi,
                 Page::Output | Page::Input => Page::Sound,
+                Page::Timer => Page::Calendar,
                 _ => Page::Main,
             }),
             ControlHit::Pick(input) => {
@@ -1804,6 +1982,26 @@ impl App {
                 let (year, month) = self.cal_month;
                 self.cal_month = island_core::calendar::shift(year, month, delta);
                 self.push_controls();
+            }
+            ControlHit::TimerPage => self.set_page(Page::Timer),
+            ControlHit::TimerKey(i) => {
+                let now = self.now();
+                match i {
+                    0..=2 => self.timer.add(f64::from(TIMER_ADDS[i]) * 60.0, now),
+                    3 => self.timer.press(now),
+                    4 => self.timer.add(-60.0, now),
+                    _ => self.timer.clear(),
+                }
+                self.sync_clockwork();
+            }
+            ControlHit::WatchKey(i) => {
+                if i == 0 {
+                    let now = self.now();
+                    self.watch.press(now);
+                } else {
+                    self.watch.reset();
+                }
+                self.sync_clockwork();
             }
             ControlHit::Today => {
                 let (year, month, _) = local_today();
@@ -2690,6 +2888,8 @@ impl App {
         }
         self.bar_press = match (self.last_hit, found) {
             (Hit::Control, Some(i)) if !self.inert => Some(self.bar_page(i)),
+            // The timer's chip opens the timer page.
+            (Hit::Main, Some(_)) if !self.inert && !self.fixed => Some(Page::Timer),
             _ => None,
         };
         if !self.inert {
@@ -2743,10 +2943,12 @@ impl App {
             // The bell while the controls are showing (or the button while
             // the notifications are): change page, do not close.
             let bar_press = self.bar_press.take();
+            let on_item = matches!(self.last_hit, Hit::Control)
+                || (self.last_hit == Hit::Main && bar_press == Some(Page::Timer));
             let open = self.interaction.panel() == Panel::Control;
             // Decide the page and the place before anything shows, so the
             // drop-down opens where it belongs, already on its page.
-            if let (Some(page), true) = (bar_press, self.last_hit == Hit::Control) {
+            if let (Some(page), true) = (bar_press, on_item) {
                 let active = self.active.min(self.monitors.len().saturating_sub(1));
                 if let Some(m) = self.monitors.get_mut(active) {
                     m.control_anchor = m.page_zone(page).map(|(l, r)| (l + r) * 0.5);
@@ -2759,15 +2961,13 @@ impl App {
                 self.set_page(Page::Main);
             }
             let ev = match bar_press {
-                Some(page) if open && page != self.page && self.last_hit == Hit::Control => {
-                    InteractionEvent::CancelPress
-                }
+                Some(page) if open && page != self.page && on_item => InteractionEvent::CancelPress,
                 _ => InteractionEvent::Up,
             };
             let out = self.interaction.handle(ev, now);
             self.apply(out, now);
             if let Some(page) = bar_press {
-                if self.interaction.panel() == Panel::Control && self.last_hit == Hit::Control {
+                if self.interaction.panel() == Panel::Control && on_item {
                     // Already open on another item: glide under this one,
                     // and the pages follow the same way.
                     let active = self.active.min(self.monitors.len().saturating_sub(1));
@@ -2962,6 +3162,7 @@ impl App {
                     7 => Page::Output,
                     8 => Page::Input,
                     9 => Page::Apps,
+                    10 => Page::Timer,
                     _ => Page::Main,
                 };
                 // As a click on that page's bar item would.
@@ -2991,6 +3192,16 @@ impl App {
             // Test instances only: open the password page for the first
             // network that would ask for one (12), type a character (13).
             // Nothing here presses "Connect".
+            // Test instances only: a timer of `value` seconds, started (the
+            // page's own buttons count in minutes).
+            14 if self.test_instance => {
+                let now = self.now();
+                self.timer = island_core::Timer::default();
+                self.timer.clear();
+                self.timer.add(value as f64, now);
+                self.timer.press(now);
+                self.sync_clockwork();
+            }
             12 if self.test_instance => {
                 let found = match &self.sys.networks {
                     Some(Networks::List(list)) => list
@@ -3215,6 +3426,8 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                     // The page may have closed or changed since.
                     app.sync_media_timer();
                 }
+                TIMER_WORK => app.sync_clockwork(),
+                TIMER_RING => app.ring(),
                 TIMER_SPLASH => {
                     // SAFETY: one-shot timer on our own window.
                     unsafe {
@@ -3609,6 +3822,10 @@ pub fn run(opts: Options) -> Result<i32> {
         notice_scroll: 0,
         page: Page::Main,
         media_timer: false,
+        timer: island_core::Timer::default(),
+        watch: island_core::Stopwatch::default(),
+        chip_text: (String::new(), String::new()),
+        rings_left: 0,
         click_log,
         anim_until: 0.0,
         anim_timer: false,
@@ -3639,6 +3856,11 @@ pub fn run(opts: Options) -> Result<i32> {
     }
     app.update_clock();
     mark("clock drawn");
+    if !app.fixed {
+        // Chip A is the timer's chip: a click on it opens the timer page.
+        let now = app.now();
+        app.signal(InteractionEvent::MainOpensControl(true), now);
+    }
     // The bar's first picture reaches the screen a few frames after this;
     // the plain strips stay behind it until then, so the top is never bare.
     // SAFETY: timer on our own window.

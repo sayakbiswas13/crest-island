@@ -247,3 +247,35 @@ pub fn transparency_on() -> bool {
     };
     read.is_err() || value != 0
 }
+
+/// Windows has a sound file set for its alarm event (the user can set any
+/// event to "None" under Sounds).
+/// The value is an expandable string on this PC, so any type is taken.
+pub fn alarm_sound_set() -> bool {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_ANY};
+    let mut size = 0u32;
+    // SAFETY: only the size of the value is asked for; no buffer is given.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("AppEvents\\Schemes\\Apps\\.Default\\Notification.Looping.Alarm\\.Current"),
+            None,
+            RRF_RT_ANY,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    // An empty string is one terminating character (two bytes).
+    found.is_ok() && size > 2
+}
+
+#[cfg(test)]
+mod alarm_tests {
+    #[test]
+    fn the_alarm_lookup_answers() {
+        // What it answers depends on the PC's sound scheme; it must not fail.
+        println!("alarm sound set: {}", super::alarm_sound_set());
+    }
+}

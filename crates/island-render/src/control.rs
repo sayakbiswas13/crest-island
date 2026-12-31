@@ -132,6 +132,20 @@ const _: () = assert!(POWER_Y + SEG_H + 8.0 <= FOOTER_Y);
 /// The name shown over a round tile under the pointer.
 const TIP: (f32, f32) = (132.0, 24.0);
 // Calendar page.
+/// Calendar page: the pill at the footer's right that opens the timer page
+/// (x, y, width, height).
+const TIMER_PILL: (f32, f32, f32, f32) = (K::OPEN_WIDTH - PAD - 92.0, FOOTER_Y + 5.0, 92.0, 30.0);
+/// Timer page: the band of the large time, the two rows of buttons, then
+/// the stopwatch's caption, band and buttons.
+const TIMER_BAND_Y: f32 = HEADER_H + 8.0;
+const TIMER_BAND_H: f32 = 70.0;
+const TIMER_KEYS_Y: [f32; 2] = [164.0, 164.0 + SEG_H + 8.0];
+const WATCH_CAP_Y: f32 = 276.0;
+const WATCH_BAND_Y: f32 = 296.0;
+const WATCH_KEYS_Y: f32 = 380.0;
+const WATCH_KEY_W: f32 = (K::OPEN_WIDTH - PAD * 2.0 - SEG_GAP) / 2.0;
+/// The minutes the first row of timer buttons adds.
+pub const TIMER_ADDS: [u32; 3] = [1, 5, 15];
 const CAL_TOP_H: f32 = 84.0;
 const CAL_MONTH_Y: f32 = 92.0;
 const CAL_NAV: f32 = 32.0;
@@ -269,6 +283,8 @@ pub enum Page {
     Input,
     /// Programs running in the background.
     Apps,
+    /// A countdown timer and a stopwatch (reached from the calendar).
+    Timer,
 }
 
 /// What a point in the open control center lands on.
@@ -305,6 +321,13 @@ pub enum ControlHit {
     AppMute(usize),
     /// Sound page: a device name, which opens its list (true: microphone).
     Pick(bool),
+    /// Calendar page: the pill that opens the timer page.
+    TimerPage,
+    /// Timer page: add 1, 5 or 15 minutes (0..=2), the main button (3),
+    /// take a minute away (4), clear (5).
+    TimerKey(usize),
+    /// Timer page: the stopwatch's main button (0) and Reset (1).
+    WatchKey(usize),
     /// Previous, play / pause, next.
     Media(usize),
     /// The media tile's progress line, with the fraction (0..=1) at that
@@ -418,7 +441,29 @@ pub fn app_menu_hit(row: usize, x: f32, y: f32) -> Option<usize> {
 pub fn hit(page: Page, x: f32, y: f32) -> Option<ControlHit> {
     let (cx, cy) = (x - (K::RIGHT - K::OPEN_WIDTH), y - K::TOP);
     let within = |l: f32, t: f32, w: f32, h: f32| cx >= l && cx < l + w && cy >= t && cy < t + h;
+    if page == Page::Timer {
+        if within(0.0, 0.0, 170.0, HEADER_H) {
+            return Some(ControlHit::Back);
+        }
+        for (row, y0) in TIMER_KEYS_Y.into_iter().enumerate() {
+            for i in 0..3 {
+                if within(PAD + i as f32 * (SEG_W + SEG_GAP), y0, SEG_W, SEG_H) {
+                    return Some(ControlHit::TimerKey(row * 3 + i));
+                }
+            }
+        }
+        for i in 0..2 {
+            let x0 = PAD + i as f32 * (WATCH_KEY_W + SEG_GAP);
+            if within(x0, WATCH_KEYS_Y, WATCH_KEY_W, SEG_H) {
+                return Some(ControlHit::WatchKey(i));
+            }
+        }
+        return None;
+    }
     if page == Page::Calendar {
+        if within(TIMER_PILL.0, TIMER_PILL.1, TIMER_PILL.2, TIMER_PILL.3) {
+            return Some(ControlHit::TimerPage);
+        }
         if within(0.0, FOOTER_Y, K::OPEN_WIDTH, FOOTER_H) {
             return Some(ControlHit::Footer);
         }
@@ -623,8 +668,33 @@ pub fn hover_rect(page: Page, hit: ControlHit, rows: usize) -> Option<(f32, f32,
             10.0,
         ),
         (Page::Calendar, ControlHit::Today) => (PAD, 10.0, wide, CAL_TOP_H - 18.0, 18.0),
-        (Page::Calendar, ControlHit::Footer) => (PAD, FOOTER_Y + 5.0, wide, 30.0, 10.0),
+        (Page::Calendar, ControlHit::Footer) => {
+            (PAD, FOOTER_Y + 5.0, wide - TIMER_PILL.2 - 8.0, 30.0, 10.0)
+        }
+        (Page::Calendar, ControlHit::TimerPage) => (
+            TIMER_PILL.0,
+            TIMER_PILL.1,
+            TIMER_PILL.2,
+            TIMER_PILL.3,
+            TIMER_PILL.3 * 0.5,
+        ),
         (Page::Calendar, _) => return None,
+        (Page::Timer, ControlHit::Back) => (10.0, 12.0, 32.0, 32.0, 10.0),
+        (Page::Timer, ControlHit::TimerKey(i)) if i < 6 => (
+            PAD + (i % 3) as f32 * (SEG_W + SEG_GAP),
+            TIMER_KEYS_Y[i / 3],
+            SEG_W,
+            SEG_H,
+            SEG_H * 0.5,
+        ),
+        (Page::Timer, ControlHit::WatchKey(i)) if i < 2 => (
+            PAD + i as f32 * (WATCH_KEY_W + SEG_GAP),
+            WATCH_KEYS_Y,
+            WATCH_KEY_W,
+            SEG_H,
+            SEG_H * 0.5,
+        ),
+        (Page::Timer, _) => return None,
         (Page::Sound, ControlHit::Mute) => (KNOB_ICON.0, SOUND_TRACK_Y - 16.0, 34.0, 32.0, 10.0),
         (Page::Sound, ControlHit::Pick(input)) => (
             PAD,
@@ -934,13 +1004,140 @@ fn draw_calendar(p: &Painter, s: &ControlView, t: Theme) -> Result<()> {
         p.text(&label, cx - w * 0.5, cy - h * 0.5, day, f32::INFINITY, ink)?;
     }
     rule(FOOTER_Y);
+    // The way to the timer page; while a timer counts it shows the time.
+    let (px, py, pw, ph) = TIMER_PILL;
+    p.fill_round_rect(px, py, pw, ph, ph * 0.5, t.text.with_alpha(0.075));
+    p.icon(glyph::TIMER, px + 18.0, py + ph * 0.5, 15.0, t.text)?;
+    let idle = s.timer.phase == island_core::timer::TimerPhase::Idle;
+    let label = if !idle {
+        s.timer.time.as_str()
+    } else if s.timer.watch_running {
+        s.timer.watch.as_str()
+    } else {
+        "Timer"
+    };
+    let tab = TextStyle {
+        tabular: true,
+        ..NAME
+    };
+    let (_, lh) = p.measure(label, tab)?;
+    p.text(
+        label,
+        px + 32.0,
+        py + (ph - lh) * 0.5,
+        tab,
+        pw - 40.0,
+        t.text,
+    )?;
     p.text(
         "Date & time settings\u{2026}",
         PAD + 6.0,
         FOOTER_Y + 11.0,
         ROW,
-        240.0,
+        220.0,
         t.text,
+    )
+}
+
+/// The label of the timer's main button, and whether it can be pressed.
+pub fn timer_main(v: &crate::TimerView) -> (&'static str, bool) {
+    use island_core::timer::TimerPhase as P;
+    match v.phase {
+        P::Idle => ("Start", v.can_start),
+        P::Running => ("Pause", true),
+        P::Paused => ("Resume", true),
+        P::Done => ("Dismiss", true),
+    }
+}
+
+fn draw_timer(p: &Painter, s: &ControlView, t: Theme) -> Result<()> {
+    use island_core::timer::TimerPhase;
+    let v = &s.timer;
+    let wide = K::OPEN_WIDTH - PAD * 2.0;
+    let rule = |y: f32| p.fill_round_rect(PAD, y, wide, 1.0, 0.5, t.text.with_alpha(0.10));
+    let big = TextStyle {
+        size: 44.0,
+        weight: 600,
+        tabular: true,
+    };
+    // A pill button: `lit` filled, `off` with nothing to do.
+    let key = |x: f32, y: f32, w: f32, name: &str, lit: bool, off: bool| -> Result<()> {
+        let (fill, ink) = if off {
+            (t.text.with_alpha(0.04), t.text.with_alpha(0.3))
+        } else if lit {
+            (t.text.with_alpha(0.94), t.surface)
+        } else {
+            (t.text.with_alpha(0.075), t.text)
+        };
+        p.fill_round_rect(x, y, w, SEG_H, SEG_H * 0.5, fill);
+        let (tw, th) = p.measure(name, NAME)?;
+        p.text(
+            name,
+            x + (w - tw) * 0.5,
+            y + (SEG_H - th) * 0.5,
+            NAME,
+            w,
+            ink,
+        )
+    };
+    let centred = |text: &str, y: f32, h: f32, ink| -> Result<()> {
+        let (tw, th) = p.measure(text, big)?;
+        p.text(
+            text,
+            (K::OPEN_WIDTH - tw) * 0.5,
+            y + (h - th) * 0.5,
+            big,
+            f32::INFINITY,
+            ink,
+        )
+    };
+    p.icon(glyph::BACK, 26.0, 28.0, 12.0, t.text_dim)?;
+    p.text("Timer", 42.0, 17.0, HEAD, 160.0, t.text)?;
+    rule(HEADER_H - 5.0);
+    let (word, ink) = match v.phase {
+        TimerPhase::Done => ("Finished", t.accent),
+        TimerPhase::Paused => ("Paused", t.text_dim),
+        _ => ("", t.text),
+    };
+    centred(&v.time, TIMER_BAND_Y, TIMER_BAND_H, ink)?;
+    if !word.is_empty() {
+        let (ww, _) = p.measure(word, SMALL)?;
+        let y = TIMER_BAND_Y + TIMER_BAND_H + 2.0;
+        p.text(
+            word,
+            (K::OPEN_WIDTH - ww) * 0.5,
+            y,
+            SMALL,
+            200.0,
+            t.text_dim,
+        )?;
+    }
+    let (main, live) = timer_main(v);
+    let adds = TIMER_ADDS.map(|m| format!("+{m} min"));
+    let names = [
+        adds[0].as_str(),
+        adds[1].as_str(),
+        adds[2].as_str(),
+        main,
+        "\u{2212}1 min",
+        "Clear",
+    ];
+    for (i, name) in names.into_iter().enumerate() {
+        let x = PAD + (i % 3) as f32 * (SEG_W + SEG_GAP);
+        key(x, TIMER_KEYS_Y[i / 3], SEG_W, name, i == 3, i == 3 && !live)?;
+    }
+    rule(WATCH_CAP_Y - 12.0);
+    p.text("Stopwatch", PAD + 6.0, WATCH_CAP_Y, SMALL, wide, t.text_dim)?;
+    centred(&v.watch, WATCH_BAND_Y, TIMER_BAND_H, t.text)?;
+    let go = if v.watch_running { "Stop" } else { "Start" };
+    key(PAD, WATCH_KEYS_Y, WATCH_KEY_W, go, true, false)?;
+    key(
+        PAD + WATCH_KEY_W + SEG_GAP,
+        WATCH_KEYS_Y,
+        WATCH_KEY_W,
+        "Reset",
+        false,
+        v.watch_zero,
     )
 }
 
@@ -1165,6 +1362,9 @@ fn draw_reading(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()
 fn draw_list(p: &Painter, page: Page, s: &ControlView, t: Theme) -> Result<()> {
     if page == Page::Calendar {
         return draw_calendar(p, s, t);
+    }
+    if page == Page::Timer {
+        return draw_timer(p, s, t);
     }
     if matches!(page, Page::Sound | Page::Battery) {
         return draw_reading(p, page, s, t);
@@ -2231,6 +2431,7 @@ impl ControlScene {
                 || before.apps_armed != view.apps_armed
                 || before.apps_menu_hot != view.apps_menu_hot
                 || before.calendar != view.calendar
+                || before.timer.state() != view.timer.state()
                 || before.notice_scroll != view.notice_scroll
                 || before.volume.map(|v| v.1) != view.volume.map(|v| v.1)
                 || names(&before) != names(view)
@@ -2240,7 +2441,10 @@ impl ControlScene {
                 || before.power_armed != view.power_armed
                 || before.quick != view.quick
                 || before.note != view.note;
-            let level = before.volume != view.volume || before.sound != view.sound;
+            // The timer's seconds tick like a level: no cross-fade.
+            let level = before.volume != view.volume
+                || before.sound != view.sound
+                || before.timer != view.timer;
             if state {
                 self.layers.redraw_fade(self.list_layer, fade)?;
             } else if level {
@@ -2401,7 +2605,7 @@ impl ControlScene {
                 Page::Output => s.sound.outputs.len().min(MAX_ROWS),
                 Page::Input => s.sound.inputs.len().min(MAX_ROWS),
                 Page::Apps => s.apps.len().min(MAX_ROWS),
-                Page::Calendar | Page::Battery | Page::WifiKey => 0,
+                Page::Calendar | Page::Battery | Page::WifiKey | Page::Timer => 0,
             }
         };
         let rect = hit.and_then(|h| hover_rect(self.page.get(), h, rows));
@@ -2702,6 +2906,54 @@ mod tests {
         assert_eq!(seek_part(Some((500.0, 120.0))), Some(1.0));
         assert_eq!(seek_part(Some((1.0, 0.0))), None);
         assert_eq!(seek_part(None), None);
+    }
+
+    #[test]
+    fn timer_page_areas() {
+        let at = |page, x: f32, y: f32| hit(page, K::RIGHT - K::OPEN_WIDTH + x, K::TOP + y);
+        let mid = SEG_H * 0.5;
+        for i in 0..6 {
+            let x = PAD + (i % 3) as f32 * (SEG_W + SEG_GAP) + 10.0;
+            assert_eq!(
+                at(Page::Timer, x, TIMER_KEYS_Y[i / 3] + mid),
+                Some(ControlHit::TimerKey(i))
+            );
+        }
+        assert_eq!(
+            at(Page::Timer, PAD + 10.0, WATCH_KEYS_Y + mid),
+            Some(ControlHit::WatchKey(0))
+        );
+        assert_eq!(
+            at(
+                Page::Timer,
+                PAD + WATCH_KEY_W + SEG_GAP + 10.0,
+                WATCH_KEYS_Y + mid
+            ),
+            Some(ControlHit::WatchKey(1))
+        );
+        assert_eq!(at(Page::Timer, 30.0, 28.0), Some(ControlHit::Back));
+        assert_eq!(at(Page::Timer, 100.0, TIMER_BAND_Y + 20.0), None);
+        // On the calendar the pill is its own area inside the footer.
+        assert_eq!(
+            at(Page::Calendar, TIMER_PILL.0 + 20.0, TIMER_PILL.1 + 10.0),
+            Some(ControlHit::TimerPage)
+        );
+        assert_eq!(
+            at(Page::Calendar, 60.0, FOOTER_Y + 12.0),
+            Some(ControlHit::Footer)
+        );
+        // Every button has a highlight where it is pressed.
+        for h in [
+            ControlHit::TimerKey(4),
+            ControlHit::WatchKey(1),
+            ControlHit::Back,
+        ] {
+            assert!(hover_rect(Page::Timer, h, 0).is_some());
+        }
+        let mut v = crate::TimerView::default();
+        assert_eq!(timer_main(&v), ("Start", false));
+        v.phase = island_core::timer::TimerPhase::Running;
+        assert_eq!(timer_main(&v), ("Pause", true));
     }
 
     #[test]

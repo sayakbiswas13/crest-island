@@ -148,8 +148,8 @@ impl Morph {
     }
 }
 
-const COMPACT_WIDTH: f32 = 196.0;
-const PEEK_WIDTH: f32 = 280.0;
+const COMPACT_WIDTH: f32 = 104.0;
+const PEEK_WIDTH: f32 = 204.0;
 const SECOND_WIDTH: f32 = 84.0;
 
 /// Chip B hidden inside the right end of a chip A of width `aw`.

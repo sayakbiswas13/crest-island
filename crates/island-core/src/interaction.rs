@@ -31,6 +31,9 @@ pub enum InteractionEvent {
     EndSecond,
     /// Hold the control center open regardless of the pointer (motion lab).
     PinControl(bool),
+    /// Chip A opens the control center (its page is the app's to choose),
+    /// not a panel of its own.
+    MainOpensControl(bool),
     /// Let go of a press without it counting as a click.
     CancelPress,
     /// Close whichever drop-down is open (an action in it was carried out).
@@ -69,6 +72,7 @@ pub struct Interaction {
     /// The open drop-down is the control center, not the activity panel.
     control: bool,
     pinned_control: bool,
+    main_control: bool,
 }
 
 impl Interaction {
@@ -95,6 +99,7 @@ impl Interaction {
             second_until: None,
             control: false,
             pinned_control: false,
+            main_control: false,
         }
     }
 
@@ -195,7 +200,7 @@ impl Interaction {
                         // The volume chip and the bar button open the
                         // control center; the activity chip opens its panel.
                         let wants = match origin {
-                            Hit::Main => Some(false),
+                            Hit::Main => Some(self.main_control),
                             Hit::Bubble | Hit::Control => Some(true),
                             _ => None,
                         };
@@ -248,6 +253,7 @@ impl Interaction {
                     self.pending = None;
                 }
             }
+            InteractionEvent::MainOpensControl(on) => self.main_control = on,
             InteractionEvent::CancelPress => {
                 if self.pressed.take().is_some() {
                     out.press = Some(false);
@@ -271,7 +277,8 @@ impl Interaction {
                         self.pending = None;
                         if self.hit != Hit::Outside {
                             self.expanded = true;
-                            self.control = matches!(self.hit, Hit::Control | Hit::ControlPanel);
+                            self.control = matches!(self.hit, Hit::Control | Hit::ControlPanel)
+                                || (self.hit == Hit::Main && self.main_control);
                         }
                     }
                     Some(Pending::Collapse(t)) if now >= t => {
@@ -570,5 +577,19 @@ mod tests {
             i.handle(E::PinControl(false), 1.0).mode,
             Some(Mode::Compact)
         );
+    }
+    #[test]
+    fn chip_a_can_open_the_control_center_instead_of_its_panel() {
+        let mut i = Interaction::new(Mode::Compact, ExpandTrigger::Click);
+        i.handle(InteractionEvent::MainOpensControl(true), 0.0);
+        i.handle(InteractionEvent::Pointer(Hit::Main), 0.0);
+        i.handle(InteractionEvent::Down, 0.1);
+        let out = i.handle(InteractionEvent::Up, 0.2);
+        assert_eq!(out.clicked, Some(Hit::Main));
+        assert_eq!(i.panel(), Panel::Control);
+        // The same click again closes it.
+        i.handle(InteractionEvent::Down, 0.3);
+        i.handle(InteractionEvent::Up, 0.4);
+        assert_eq!(i.panel(), Panel::None);
     }
 }

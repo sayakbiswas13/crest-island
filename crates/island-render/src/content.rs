@@ -37,6 +37,7 @@ pub mod glyph {
     pub const CAPTIONS: char = '\u{F108}';
     pub const FOCUS: char = '\u{F109}';
     pub const DISPLAY: char = '\u{F10A}';
+    pub const TIMER: char = '\u{F10B}';
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -228,8 +229,36 @@ pub struct ControlView {
     /// How many notifications are scrolled off above the first row shown.
     pub notice_scroll: usize,
     pub calendar: CalendarView,
+    pub timer: TimerView,
     /// The reason the last change was refused, if any.
     pub note: String,
+}
+
+/// The timer page: a countdown and a stopwatch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimerView {
+    /// What is left, or what it is set to: "5:00".
+    pub time: String,
+    pub phase: island_core::timer::TimerPhase,
+    /// Start has something to count.
+    pub can_start: bool,
+    /// The stopwatch's count: "0:00".
+    pub watch: String,
+    pub watch_running: bool,
+    /// Nothing counted: Reset has nothing to do.
+    pub watch_zero: bool,
+}
+
+impl TimerView {
+    /// Everything but the two times, which move every second.
+    pub fn state(&self) -> (island_core::timer::TimerPhase, bool, bool, bool) {
+        (
+            self.phase,
+            self.can_start,
+            self.watch_running,
+            self.watch_zero,
+        )
+    }
 }
 
 /// The calendar drop-down: a month, and today.

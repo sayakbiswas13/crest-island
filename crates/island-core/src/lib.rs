@@ -7,6 +7,7 @@ pub mod interaction;
 pub mod layout;
 pub mod motion;
 pub mod spring;
+pub mod timer;
 
 pub use interaction::{ExpandTrigger, Interaction, InteractionEvent, InteractionOutput};
 pub use layout::{
@@ -17,3 +18,4 @@ pub use layout::{
 };
 pub use motion::{MorphMirror, SpringCmd, Tuning};
 pub use spring::{Spring, SpringParams};
+pub use timer::{clock_text, Stopwatch, Timer, TimerPhase};

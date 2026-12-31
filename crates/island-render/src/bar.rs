@@ -75,6 +75,8 @@ struct BarState {
     title: String,
     line: String,
     playing: bool,
+    /// Chip A belongs to the timer: its mark is the timer's.
+    timer: bool,
     volume: String,
     muted: bool,
     /// (radio, connected to a network / a device).
@@ -395,6 +397,9 @@ impl BarScene {
         self.icon_layer = self
             .layers
             .add(&icon, left + 6.0, top + 4.0, 16.0, 16.0, move |p| {
+                if state.borrow().timer {
+                    return p.icon(glyph::TIMER, 8.0, 8.0, 16.0, t.accent);
+                }
                 p.fill_round_rect(0.0, 0.0, 16.0, 16.0, 5.0, t.accent);
                 if state.borrow().playing {
                     for (i, bar) in [5.0f32, 9.0, 6.0].into_iter().enumerate() {
@@ -773,6 +778,25 @@ impl BarScene {
             self.layers.redraw_one(self.line_layer)?;
         }
         if icon_changed {
+            self.layers.redraw_one(self.icon_layer)?;
+        }
+        Ok(())
+    }
+
+    /// Chip A as the timer's chip: the time, and the line it shows when it
+    /// grows for a moment.
+    pub fn set_chip(&self, text: &str, line: &str) -> Result<()> {
+        let mut s = self.state.borrow_mut();
+        let (text_changed, mark_changed) = (s.title != text || s.line != line, !s.timer);
+        s.title = text.to_owned();
+        s.line = line.to_owned();
+        s.timer = true;
+        drop(s);
+        if text_changed {
+            self.layers.redraw_one(self.title_layer)?;
+            self.layers.redraw_one(self.line_layer)?;
+        }
+        if mark_changed {
             self.layers.redraw_one(self.icon_layer)?;
         }
         Ok(())

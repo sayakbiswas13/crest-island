@@ -272,6 +272,16 @@ pub fn draw(p: &Painter, id: char, cx: f32, cy: f32, size: f32, c: Rgba) -> Resu
             pen.line(&[Move(8.6, 16.6), Quad(10.0, 17.8, 11.4, 16.6)])?;
             pen.line(&[Move(10.0, 4.0), Line(10.0, 5.6)])?;
         }
+        glyph::TIMER => {
+            // A stopwatch: the case, its crown and one hand.
+            pen.line(&[
+                Move(10.0, 5.6),
+                Arc(5.6, 10.0, 16.8, true),
+                Arc(5.6, 10.0, 5.6, true),
+            ])?;
+            pen.line(&[Move(8.4, 3.0), Line(11.6, 3.0)])?;
+            pen.line(&[Move(10.0, 11.2), Line(10.0, 8.2)])?;
+        }
         glyph::CLOSE => {
             pen.line(&[Move(5.4, 5.4), Line(14.6, 14.6)])?;
             pen.line(&[Move(14.6, 5.4), Line(5.4, 14.6)])?;
