@@ -1,7 +1,9 @@
 # Installs Crest Island for the current user (no admin):
 #   1. copies the release build to %LOCALAPPDATA%\Programs\CrestIsland
 #   2. registers its package identity for that folder
-#   3. makes it start at every sign-in (HKCU ...\Run, value "CrestIsland")
+#   3. makes it start at every sign-in: a scheduled task "Crest Island" that
+#      runs at sign-in, which Windows starts seconds before the programs in
+#      its Run list; if the task cannot be made, HKCU ...\Run, value "CrestIsland"
 #   4. starts it now
 # Undo everything with:  .\install.ps1 -Remove
 param([string]$From = "", [switch]$Remove)
@@ -19,6 +21,7 @@ if (-not $From) {
 }
 $dir = "$env:LOCALAPPDATA\Programs\CrestIsland"
 $exe = "$dir\crest-island.exe"
+$task = "Crest Island"
 # Only this app's own processes are stopped.
 # (Repeated, because its supervisor may restart the bar once in between.)
 foreach ($try in 1..6) {
@@ -29,6 +32,7 @@ foreach ($try in 1..6) {
 }
 if ($Remove) {
   if (Test-Path $exe) { & $exe --autostart off }
+  Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
   & "$PSScriptRoot\register.ps1" -Remove
   if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
   "Crest Island removed"; return
@@ -52,7 +56,31 @@ try {
   "Note: the package identity was not registered ($($_.Exception.Message.Split([char]10)[0]))."
   "      Turn on Developer Mode (Settings > System > For developers) and run this again for live notification updates."
 }
-& $exe --autostart on
-Start-Process $exe
+# Start at sign-in. A task with a sign-in trigger for this user needs no
+# admin rights and is started by Windows well before the Run list.
+# https://learn.microsoft.com/powershell/module/scheduledtasks/register-scheduledtask
+# Priority 4 is the normal one; a task's default (7) starts programs slowly.
+$byTask = $false
+try {
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+  Register-ScheduledTask -TaskName $task -Force -ErrorAction Stop `
+    -Action (New-ScheduledTaskAction -Execute $exe) `
+    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $me) `
+    -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited) `
+    -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -Priority 4 -MultipleInstances IgnoreNew) | Out-Null
+  $byTask = $true
+} catch {
+  "Note: the sign-in task was not made ($($_.Exception.Message.Split([char]10)[0])); using the Run list."
+}
+if ($byTask) {
+  # One way in only, or the bar would be started twice at sign-in.
+  & $exe --autostart off
+  "starts at sign-in: task"
+  Start-ScheduledTask -TaskName $task
+} else {
+  & $exe --autostart on
+  "starts at sign-in: Run list"
+  Start-Process $exe
+}
 Start-Sleep -Milliseconds 1500
 "running: $([bool](Get-Process crest-island -ErrorAction SilentlyContinue))"

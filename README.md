@@ -136,8 +136,10 @@ powershell -ExecutionPolicy Bypass -File .\packaging\install.ps1
 This is what `Install.cmd` in a release runs. It copies the release build to `%LOCALAPPDATA%\Programs\CrestIsland`,
 registers its package identity for your user (a loose, unsigned registration,
 which Windows only allows with Developer Mode on; skipped with a note
-otherwise), adds a start-at-sign-in entry
-under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and starts it.
+otherwise), makes it start at sign-in
+(a scheduled task named "Crest Island", which Windows starts sooner than its
+Run list; an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+if the task cannot be made), and starts it.
 Nothing needs admin rights.
 
 Remove all of it:
